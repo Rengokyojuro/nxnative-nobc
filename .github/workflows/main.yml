@@ -1,0 +1,1343 @@
+name: "Universal NXNative IPA Builder"
+
+"on":
+  workflow_dispatch:
+    inputs:
+      drive_folder_id:
+        description: "Google Drive folder ID containing one game (base package plus optional updates and DLC)"
+        required: true
+        type: string
+      output_folder_id:
+        description: "Optional Google Drive output folder ID (empty = use the game folder)"
+        required: false
+        default: ""
+        type: string
+      build_type:
+        description: "Texture build path"
+        type: choice
+        required: true
+        default: no-bc
+        options:
+          - bc
+          - no-bc
+      romfs_mode:
+        description: "Keep game data in the IPA or output a separate RomFS.img"
+        type: choice
+        required: true
+        default: split
+        options:
+          - single
+          - split
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      ROMFS_NAME: "RomFS.img"
+      HOMEBREW_CACHE: ${{ runner.temp }}/nxnative-homebrew-cache
+
+    steps:
+      - name: Check out NXNative BC
+        if: inputs.build_type == 'bc'
+        uses: actions/checkout@v4
+        with:
+          repository: seedds/nxnative
+          ref: e693bb8993ba4ee081d662b720227b12587cfbf0
+          path: nxnative
+
+      - name: Check out NXNative No-BC
+        if: inputs.build_type == 'no-bc'
+        uses: actions/checkout@v4
+        with:
+          repository: mianmuhammadse/nxnative-nobc
+          ref: 028643e7ca84a5b67d69db01db647728c4dd0096
+          path: nxnative
+
+      - name: Record NXNative revision
+        id: source
+        run: |
+          set -euo pipefail
+          commit="$(git -C nxnative rev-parse HEAD)"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Using NXNative revision: $commit"
+
+      - name: Disable increased address-space patch rules
+        working-directory: nxnative
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import runpy
+
+          path = Path("dm/tools/sdk_patches.py")
+          if not path.is_file():
+              raise SystemExit(f"Missing NXNative SDK patch file: {path}")
+
+          source = path.read_text(encoding="utf-8")
+          if "MATCH_CUTS = {'sdk': [" not in source:
+              raise SystemExit("Unexpected sdk_patches.py layout; refusing to assume the address-space patch rules were disabled")
+
+          # This workflow does not use the SDK-wide node-area or address-region
+          # alignment patches. Game-specific profile values remain unchanged.
+          source += "\n\n# Workflow-local override: disable SDK-wide address-region modifications.\nMATCH_CUTS = {}\n"
+          path.write_text(source, encoding="utf-8")
+
+          loaded = runpy.run_path(str(path))
+          if loaded.get("MATCH_CUTS") != {}:
+              raise SystemExit("SDK-wide address-region patch rules are still enabled")
+          print("Confirmed: SDK-wide node-area/address-region patches are disabled for this build.")
+          print("Confirmed: the game's original game.tsv memory values are not modified.")
+          PY
+
+      - name: Check available disk space and Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+          python3 --version
+          df -h "$RUNNER_TEMP"
+
+      - name: Restore Homebrew download cache
+        id: homebrew-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-homebrew-cache
+          key: nxnative-homebrew-${{ runner.os }}-${{ runner.arch }}-python312-xcodegen-zstd-glslang-v1
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          xcodebuild -downloadComponent MetalToolchain
+          brew update
+          brew install python@3.12 xcodegen zstd glslang
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
+
+      - name: Save Homebrew download cache
+        if: success() && steps.homebrew-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-homebrew-cache
+          key: nxnative-homebrew-${{ runner.os }}-${{ runner.arch }}-python312-xcodegen-zstd-glslang-v1
+
+      - name: Record Python runtime version
+        id: python-runtime
+        run: |
+          set -euo pipefail
+          version="$(python3.12 -c 'import platform; print(platform.python_version())')"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Python runtime version for dependency cache: $version"
+
+      - name: Restore Python dependency environment
+        id: python-deps-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nx-venv
+          key: nxnative-python-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-runtime.outputs.version }}-v1-lz4-capstone5-fonttools-nsz-zbic-backports-zstd
+
+      - name: Validate restored Python dependency environment
+        id: python-deps-check
+        if: steps.python-deps-cache.outputs.cache-hit == 'true'
+        run: |
+          set -euo pipefail
+          expected_version="${{ steps.python-runtime.outputs.version }}"
+          actual_version=""
+          if [[ -x "$RUNNER_TEMP/nx-venv/bin/python" ]]; then
+            actual_version="$("$RUNNER_TEMP/nx-venv/bin/python" -c 'import platform; print(platform.python_version())' 2>/dev/null || true)"
+          fi
+          if [[ -n "$expected_version" && "$actual_version" == "$expected_version" ]] && \
+             "$RUNNER_TEMP/nx-venv/bin/python" -m pip check >/dev/null 2>&1 && \
+             "$RUNNER_TEMP/nx-venv/bin/python" -m pip show lz4 capstone fonttools nsz zbic backports.zstd >/dev/null 2>&1; then
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+            echo "Restored Python dependency environment is valid."
+          else
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+            echo "Restored Python dependency environment is missing or invalid; it will be rebuilt."
+          fi
+
+      - name: Install Python dependencies
+        if: steps.python-deps-cache.outputs.cache-hit != 'true' || steps.python-deps-check.outputs.valid != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/nx-venv"
+          python3.12 -m venv "$RUNNER_TEMP/nx-venv"
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic backports.zstd
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip check
+
+      - name: Save Python dependency environment
+        if: success() && steps.python-deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nx-venv
+          key: nxnative-python-deps-${{ runner.os }}-${{ runner.arch }}-${{ steps.python-runtime.outputs.version }}-v1-lz4-capstone5-fonttools-nsz-zbic-backports-zstd
+
+      - name: Free unused build caches
+        run: |
+          set -euo pipefail
+          brew cleanup -s -f || true
+          "$RUNNER_TEMP/nx-venv/bin/python" -m pip cache purge || true
+          rm -rf "$HOME/Library/Developer/Xcode/DerivedData"
+          echo "Disk space after cleanup:"
+          df -h "$RUNNER_TEMP"
+
+      - name: Prepare build report clock
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nxnative-universal"
+          date +%s > "$RUNNER_TEMP/nxnative-universal/start-time.txt"
+
+      - name: Download game packages from Google Drive and inspect existing outputs
+        id: download
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+          DRIVE_FOLDER_ID: ${{ inputs.drive_folder_id }}
+          OUTPUT_FOLDER_ID_INPUT: ${{ inputs.output_folder_id }}
+          INPUTS_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          ROMFS_NAME: ${{ env.ROMFS_NAME }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$INPUTS_DIR"
+
+          for name in GOOGLE_CLIENT_ID GOOGLE_CLIENT_SECRET GOOGLE_REFRESH_TOKEN PROD_KEYS DRIVE_FOLDER_ID; do
+            test -n "${!name}" || { echo "::error::Missing required secret or input: $name"; exit 1; }
+          done
+
+          printf '%s' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+          chmod 600 "$RUNNER_TEMP/prod.keys"
+          test -s "$RUNNER_TEMP/prod.keys" || { echo "::error::prod.keys was not written"; exit 1; }
+
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          SUPPORTED = {".nsp", ".xci", ".nsz", ".xcz"}
+          TOKEN = {"value": None, "time": 0.0}
+
+          def access_token():
+              if TOKEN["value"] and time.time() - TOKEN["time"] < 2400:
+                  return TOKEN["value"]
+              form = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+                  "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+                  "grant_type": "refresh_token",
+              }).encode()
+              request = urllib.request.Request("https://oauth2.googleapis.com/token", data=form)
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      TOKEN["value"] = json.load(response)["access_token"]
+              except urllib.error.HTTPError as error:
+                  print(f"GOOGLE OAUTH TOKEN ERROR {error.code}: {error.read().decode('utf-8', 'replace')}", flush=True)
+                  raise
+              TOKEN["time"] = time.time()
+              return TOKEN["value"]
+
+          def request_json(url, method="GET", body=None):
+              headers = {"Authorization": "Bearer " + access_token()}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  headers["Content-Type"] = "application/json; charset=UTF-8"
+              request = urllib.request.Request(url, data=data, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  print(f"GOOGLE DRIVE API ERROR {error.code}: {error.read().decode('utf-8', 'replace')}", flush=True)
+                  raise
+
+          def list_folder(folder_id, recursive=True):
+              # Walk every descendant folder for inputs; output inspection stays in
+              # the selected output folder itself so detection matches upload paths.
+              pending = [folder_id]
+              visited = {folder_id}
+              found = []
+              while pending:
+                  current_folder = pending.pop(0)
+                  params = {
+                      "q": "'%s' in parents and trashed=false" % current_folder.replace("'", "\\'"),
+                      "fields": "nextPageToken,files(id,name,size,md5Checksum,mimeType,modifiedTime,appProperties)",
+                      "pageSize": 1000,
+                      "orderBy": "modifiedTime desc",
+                      "supportsAllDrives": "true",
+                      "includeItemsFromAllDrives": "true",
+                  }
+                  while True:
+                      url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+                      page = request_json(url)
+                      for item in page.get("files", []):
+                          if item.get("mimeType") == "application/vnd.google-apps.folder":
+                              child_id = item.get("id")
+                              if recursive and child_id and child_id not in visited:
+                                  visited.add(child_id)
+                                  pending.append(child_id)
+                          else:
+                              found.append(item)
+                      token = page.get("nextPageToken")
+                      if not token:
+                          break
+                      params["pageToken"] = token
+              return found
+
+          def download_file(item, destination):
+              url = "https://www.googleapis.com/drive/v3/files/%s?alt=media&supportsAllDrives=true" % item["id"]
+              last_error = None
+              for attempt in range(1, 5):
+                  digest_md5 = hashlib.md5()
+                  digest_sha = hashlib.sha256()
+                  total = 0
+                  try:
+                      req = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+                      with urllib.request.urlopen(req, timeout=900) as response, destination.open("wb") as output:
+                          while True:
+                              chunk = response.read(8 * 1024 * 1024)
+                              if not chunk:
+                                  break
+                              output.write(chunk)
+                              digest_md5.update(chunk)
+                              digest_sha.update(chunk)
+                              total += len(chunk)
+                      if item.get("size") and total != int(item["size"]):
+                          raise IOError(f"size mismatch: downloaded {total}, expected {item['size']}")
+                      if item.get("md5Checksum") and digest_md5.hexdigest().lower() != item["md5Checksum"].lower():
+                          raise IOError("MD5 checksum mismatch")
+                      return total, digest_sha.hexdigest()
+                  except Exception as error:
+                      last_error = error
+                      destination.unlink(missing_ok=True)
+                      print(f"Download attempt {attempt}/4 failed for {item['name']}: {error}", flush=True)
+                      if attempt < 4:
+                          time.sleep(5 * attempt)
+              raise RuntimeError(f"Could not download {item['name']} after four attempts: {last_error}")
+
+          source_folder = os.environ["DRIVE_FOLDER_ID"].strip()
+          output_folder = os.environ.get("OUTPUT_FOLDER_ID_INPUT", "").strip() or source_folder
+          inputs_dir = Path(os.environ["INPUTS_DIR"])
+          inputs_dir.mkdir(parents=True, exist_ok=True)
+          # The runner is fresh; do not accidentally include remnants from another job.
+          for old in inputs_dir.iterdir():
+              if old.is_file():
+                  old.unlink()
+
+          source_files = list_folder(source_folder)
+          packages = [f for f in source_files if Path(f.get("name", "")).suffix.lower() in SUPPORTED and f.get("mimeType") != "application/vnd.google-apps.folder"]
+          if not packages:
+              raise SystemExit("No supported NSP/XCI/NSZ/XCZ packages were found in the supplied Google Drive folder.")
+
+          print(f"Drive folder contains {len(source_files)} item(s); downloading {len(packages)} supported game package(s).")
+          seen_names = set()
+          identities = []
+          for item in sorted(packages, key=lambda x: (x.get("name", "").lower(), x["id"])):
+              original_name = item["name"]
+              safe_name = re.sub(r"[\\/\x00-\x1f]", "_", original_name)
+              destination = inputs_dir / safe_name
+              if safe_name.lower() in seen_names or destination.exists():
+                  suffix = Path(safe_name).suffix
+                  destination = inputs_dir / (Path(safe_name).stem + "__" + item["id"][:8] + suffix)
+              seen_names.add(destination.name.lower())
+              print(f"Downloading package: {original_name}", flush=True)
+              size, sha = download_file(item, destination)
+              identities.append({"name": original_name, "size": size, "sha256": sha})
+              print(f"  verified: {size:,} bytes", flush=True)
+
+          input_hash = hashlib.sha256(json.dumps(sorted(identities, key=lambda x: (x["name"].lower(), x["sha256"])), sort_keys=True).encode()).hexdigest()
+          output_files = list_folder(output_folder, recursive=False)
+          romfs_files = [f for f in output_files if f.get("name") == os.environ["ROMFS_NAME"]]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"inputs_hash={input_hash}\n")
+              output.write(f"package_count={len(packages)}\n")
+              output.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
+              output.write("existing_ipa_detected=checked-after-title-detection\n")
+              output.write(f"output_folder_id={output_folder}\n")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"NX_OUTPUT_FOLDER_ID={output_folder}\n")
+              env_file.write(f"NX_INPUTS_HASH={input_hash}\n")
+
+          print(f"Input package fingerprint: {input_hash}")
+          print(f"Existing {os.environ['ROMFS_NAME']} found in output folder: {bool(romfs_files)}")
+          print("Existing IPA selection will be checked by detected Title ID after metadata detection.")
+          print("NXNative will classify base game, update, and DLC from package metadata; filenames are not used to assign package roles.")
+          PY
+
+      - name: Detect game and package roles from metadata
+        id: detect-game
+        env:
+          INPUTS_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          PROD_KEYS: ${{ runner.temp }}/prod.keys
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import hashlib
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          repo = Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative"
+          nx = repo / "dm/tools/nx_extract_bin/nx_extract"
+          keys = Path(os.environ["PROD_KEYS"])
+          inputs = Path(os.environ["INPUTS_DIR"])
+          if not nx.is_file() or not os.access(nx, os.X_OK):
+              raise SystemExit(f"NXNative's nx_extract executable is missing or not executable: {nx}")
+          if not keys.is_file() or keys.stat().st_size == 0:
+              raise SystemExit("prod.keys is missing or empty; cannot inspect package metadata")
+
+          source_hash = hashlib.sha256(b"".join(
+              (repo / "dm/tools/nx_extract" / name).read_bytes()
+              for name in ("Program.cs", "nx_extract.csproj")
+          )).hexdigest()[:16]
+          check = subprocess.run([str(nx), "--source-sha"], capture_output=True, text=True)
+          if check.returncode != 0 or check.stdout.strip() != source_hash:
+              raise SystemExit(
+                  "NXNative nx_extract does not match the checked-out source; refusing to infer a Title ID "
+                  f"with an unverified extractor (reported={check.stdout.strip()!r}, expected={source_hash!r})."
+              )
+
+          suffixes = {".nsp", ".xci", ".nsz", ".xcz"}
+          compressed_pair = {".nsz": ".nsp", ".xcz": ".xci"}
+          listing = sorted(
+              (p for p in inputs.iterdir() if p.is_file() and p.suffix.lower() in suffixes),
+              key=lambda p: p.name.lower(),
+          )
+          packages = []
+          for package in listing:
+              if package.stat().st_size == 0:
+                  print(f"Skipping empty package: {package.name}")
+                  continue
+              with package.open("rb") as stream:
+                  header = stream.read(0x104)
+              if header[:4] != b"PFS0" and header[0x100:] != b"HEAD":
+                  print(f"Skipping invalid NSP/XCI header: {package.name}")
+                  continue
+              sibling_suffix = compressed_pair.get(package.suffix.lower())
+              if sibling_suffix and any(
+                  other.suffix.lower() == sibling_suffix and other.stem.lower() == package.stem.lower()
+                  for other in listing
+              ):
+                  print(f"Skipping {package.name}: compressed counterpart is present")
+                  continue
+              packages.append(package)
+
+          if not packages:
+              raise SystemExit("No valid NSP/XCI/NSZ/XCZ packages remain for metadata detection.")
+
+          command = [str(nx), str(keys), "--contents", *(str(p) for p in packages)]
+          result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          output = result.stdout
+          if result.returncode not in (0, 5):
+              raise SystemExit(
+                  f"nx_extract --contents failed with exit code {result.returncode}:\n" +
+                  "\n".join(output.splitlines()[-50:])
+              )
+
+          metas = {}
+          current = None
+          for line in output.splitlines():
+              match = re.match(r"package (\d+) ", line)
+              if match:
+                  index = int(match.group(1))
+                  if index >= len(packages):
+                      raise SystemExit(f"nx_extract returned an unexpected package index: {index}")
+                  current = index
+                  metas[current] = []
+                  continue
+              if current is None:
+                  continue
+              match = re.match(r"content (\w+) ([0-9a-f]{16}) (\d+)$", line)
+              if match:
+                  metas[current].append((match.group(1), int(match.group(2), 16), int(match.group(3))))
+              elif line.startswith("[RED] "):
+                  metas[current] = line.split(": ", 1)[-1]
+
+          if len(metas) != len(packages):
+              raise SystemExit(
+                  f"nx_extract reported metadata for {len(metas)} of {len(packages)} packages; "
+                  "refusing to guess the game from incomplete metadata.\n" + "\n".join(output.splitlines()[-30:])
+              )
+
+          families = {}
+          kinds = {"Application", "Patch", "AddOnContent"}
+          for index, package in enumerate(packages):
+              records = metas[index]
+              if isinstance(records, str):
+                  print(f"Package metadata could not be read; NXNative will apply its own validation: {package.name}: {records}")
+                  continue
+              for kind, title_id, version in records:
+                  if kind not in kinds:
+                      continue
+                  low = title_id & 0xFFF
+                  if low == 0:
+                      application_id = title_id
+                  elif low == 0x800:
+                      application_id = title_id & ~0xFFF
+                  else:
+                      application_id = (title_id & ~0xFFF) - 0x1000
+                  family = families.setdefault(application_id, {"base": None, "updates": [], "dlc": []})
+                  if low == 0:
+                      family["base"] = package
+                  elif low == 0x800:
+                      family["updates"].append((version, package))
+                  else:
+                      family["dlc"].append((title_id, version, package))
+
+          game_ids = sorted(families)
+          if not game_ids:
+              raise SystemExit("No readable base-game, update, or DLC metadata was found in the supplied packages.")
+          if len(game_ids) != 1:
+              formatted = ", ".join(f"{game_id:016X}" for game_id in game_ids)
+              raise SystemExit(
+                  f"More than one game was detected in the Drive folder ({formatted}). "
+                  "NXNative requires one game per input folder for automatic Title ID selection."
+              )
+
+          detected_id = game_ids[0]
+          family = families[detected_id]
+          if family["base"] is None:
+              raise SystemExit(
+                  f"Detected title ID {detected_id:016X}, but no base-game package was found. "
+                  "Add the base game; updates and DLC alone are not enough for this build."
+              )
+
+          title_id = f"{detected_id:016X}"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"title_id={title_id}\n")
+              stream.write(f"base_package={family['base'].name}\n")
+              stream.write(f"update_count={len(family['updates'])}\n")
+              stream.write(f"dlc_count={len(family['dlc'])}\n")
+          with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
+              stream.write(f"NX_TITLE_ID={title_id}\n")
+          print(f"Detected game Title ID from package metadata: {title_id}")
+          print(f"Base game: {family['base'].name}")
+          print(f"Updates detected: {len(family['updates'])}")
+          print(f"DLC detected: {len(family['dlc'])}")
+          print("The build command will omit --title-id so NXNative independently performs its normal automatic selection.")
+          PY
+
+      - name: Validate existing Drive outputs for detected game
+        id: drive-outputs
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
+          ROMFS_NAME: ${{ env.ROMFS_NAME }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          token = {"value": None, "time": 0.0}
+          def access_token():
+              if token["value"] and time.time() - token["time"] < 2400:
+                  return token["value"]
+              form = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+                  "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+                  "grant_type": "refresh_token",
+              }).encode()
+              request = urllib.request.Request("https://oauth2.googleapis.com/token", data=form)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  token["value"] = json.load(response)["access_token"]
+              token["time"] = time.time()
+              return token["value"]
+
+          folder = os.environ["OUTPUT_FOLDER_ID"].strip()
+          title_id = os.environ["TITLE_ID"].strip().upper()
+          if not folder:
+              raise SystemExit("Output folder ID was not resolved")
+          if len(title_id) != 16 or any(ch not in "0123456789ABCDEF" for ch in title_id):
+              raise SystemExit(f"Detected Title ID is invalid: {title_id!r}")
+
+          params = {
+              "q": "'%s' in parents and trashed=false" % folder.replace("'", "\\'"),
+              "fields": "nextPageToken,files(id,name,appProperties,modifiedTime)",
+              "pageSize": 1000,
+              "orderBy": "modifiedTime desc",
+              "supportsAllDrives": "true",
+              "includeItemsFromAllDrives": "true",
+          }
+          files = []
+          while True:
+              url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+              request = urllib.request.Request(url, headers={"Authorization": "Bearer " + access_token()})
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  page = json.load(response)
+              files.extend(page.get("files", []))
+              next_token = page.get("nextPageToken")
+              if not next_token:
+                  break
+              params["pageToken"] = next_token
+
+          romfs_files = [item for item in files if item.get("name") == os.environ["ROMFS_NAME"]]
+          ipa_files = [item for item in files if item.get("name", "").lower().endswith(".ipa") and item.get("appProperties", {}).get("nxnative_title_id") == title_id]
+          metadata_match = any(
+              item.get("appProperties", {}).get("nxnative_title_id") == title_id
+              and item.get("appProperties", {}).get("nxnative_inputs_hash") == os.environ["INPUTS_HASH"]
+              and item.get("appProperties", {}).get("nxnative_romfs_mode") == "split"
+              and item.get("appProperties", {}).get("nxnative_build_type") == os.environ["BUILD_TYPE"]
+              for item in romfs_files
+          )
+          untagged = [
+              item for item in romfs_files
+              if item.get("appProperties", {}).get("nxnative_title_id") in (None, "")
+          ]
+          other_game = [
+              item for item in romfs_files
+              if item.get("appProperties", {}).get("nxnative_title_id") not in (None, "", title_id)
+          ]
+          if os.environ["ROMFS_MODE"] == "split" and untagged:
+              raise SystemExit(
+                  "Found an untagged RomFS.img in the output folder. Its game cannot be verified, "
+                  "so the workflow will not reuse or overwrite it. Choose a clean, game-specific output folder."
+              )
+          if os.environ["ROMFS_MODE"] == "split" and other_game:
+              found_ids = ", ".join(sorted({item.get("appProperties", {}).get("nxnative_title_id", "unknown") for item in other_game}))
+              raise SystemExit(
+                  f"The output folder already contains RomFS.img for another game ({found_ids}); "
+                  "choose a separate output folder."
+              )
+
+          outputs = Path(os.environ["GITHUB_OUTPUT"])
+          with outputs.open("a", encoding="utf-8") as stream:
+              stream.write(f"romfs_detected={'true' if romfs_files else 'false'}\n")
+              stream.write(f"romfs_metadata_match={'true' if metadata_match else 'false'}\n")
+              stream.write(f"existing_ipa_detected={'true' if ipa_files else 'false'}\n")
+          print(f"Detected game Title ID: {title_id}")
+          print(f"Existing RomFS.img found: {bool(romfs_files)}")
+          print(f"Existing RomFS metadata matches this title/input set: {metadata_match}")
+          print(f"Existing IPA found for replacement: {bool(ipa_files)}")
+          PY
+
+      - name: Restore NXNative build workspace cache
+        id: build-cache
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+          restore-keys: |
+            nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-
+
+      - name: Apply Another Crab's Treasure memory profile (only for its Title ID)
+        if: steps.detect-game.outputs.title_id == '0100A21017C42000'
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+
+          title_id = os.environ["TITLE_ID"].strip().upper()
+          if title_id != "0100A21017C42000":
+              raise SystemExit("Refusing to apply Another Crab's Treasure memory values to another game.")
+          repo = Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative"
+          source_path = repo / "dm/games/profile_guess.py"
+          if not source_path.is_file():
+              raise SystemExit(f"NXNative profile source is missing: {source_path}")
+          source = source_path.read_text(encoding="utf-8")
+          required = ("def guess(F, hooks=None):", "def heap_signals(log, g):")
+          missing = [item for item in required if item not in source]
+          if missing:
+              raise SystemExit("Unexpected profile_guess.py layout; refusing unsafe patch: " + ", ".join(missing))
+          marker = "# WORKFLOW_ACT_MEMORY_PROFILE_OVERRIDE_V1"
+          if marker not in source:
+              source += (
+                  "\n\n" + marker + "\n"
+                  "_NX_ACT_ORIGINAL_GUESS = guess\n"
+                  "def guess(F, hooks=None):\n"
+                  "    profile = _NX_ACT_ORIGINAL_GUESS(F, hooks)\n"
+                  "    profile['mem_reserve'] = ('0x200000000', 'ACT tested workflow profile')\n"
+                  "    profile['mem_alias'] = ('0x1d8000000', 'ACT tested workflow profile')\n"
+                  "    return profile\n\n"
+                  "_NX_ACT_ORIGINAL_HEAP_SIGNALS = heap_signals\n"
+                  "def heap_signals(log, g):\n"
+                  "    changes = _NX_ACT_ORIGINAL_HEAP_SIGNALS(log, g)\n"
+                  "    for key in ('mem_reserve', 'mem_alias', 'mem_stack', 'app_pool'): changes.pop(key, None)\n"
+                  "    return changes\n"
+              )
+              compile(source, str(source_path), "exec")
+              source_path.write_text(source, encoding="utf-8")
+          else:
+              compile(source, str(source_path), "exec")
+
+          values = {"mem_reserve": "0x200000000", "mem_alias": "0x1d8000000"}
+          def patch_profile(path):
+              lines = path.read_text(encoding="utf-8").splitlines()
+              result, seen = [], set()
+              for line in lines:
+                  fields = line.split("\t")
+                  key = fields[0] if fields else ""
+                  if key in values:
+                      if key in seen:
+                          continue
+                      while len(fields) < 2:
+                          fields.append("")
+                      fields[1] = values[key]
+                      if len(fields) >= 3:
+                          fields[2] = "ACT tested workflow profile"
+                      else:
+                          fields.append("ACT tested workflow profile")
+                      result.append("\t".join(fields))
+                      seen.add(key)
+                  else:
+                      result.append(line)
+              for key, value in values.items():
+                  if key not in seen:
+                      result.append(f"{key}\t{value}\tACT tested workflow profile")
+              path.write_text("\n".join(result) + "\n", encoding="utf-8")
+              actual = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  fields = line.split("\t")
+                  if len(fields) >= 2 and fields[0] in values:
+                      actual[fields[0]] = fields[1].strip().lower()
+              for key, value in values.items():
+                  if actual.get(key) != value:
+                      raise SystemExit(f"Could not apply {key}={value} in {path}")
+
+          candidates = [
+              repo / "dm/games" / title_id / "game.tsv",
+              Path(os.environ["WORK_DIR"]) / "profile" / title_id / "game.tsv",
+              Path(os.environ["GAME_DIR"]) / f"{title_id}_build" / "profile" / title_id / "game.tsv",
+          ]
+          patched = []
+          for profile in candidates:
+              if profile.is_file():
+                  patch_profile(profile)
+                  patched.append(str(profile))
+          print("Another Crab's Treasure-only profile values:")
+          print("  mem_reserve = 0x200000000")
+          print("  mem_alias   = 0x1d8000000")
+          print("  mem_stack and app_pool are left unchanged.")
+          print("Existing profiles patched: " + (", ".join(patched) if patched else "none; profile_guess.py will apply these when generating the provisional profile"))
+          PY
+
+      - name: Build detected game IPA
+        id: build-ipa
+        working-directory: nxnative
+        env:
+          BUILD_TYPE: ${{ inputs.build_type }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
+          BUILD_LOG: ${{ runner.temp }}/nxnative-universal/build.log
+        run: |
+          set -euo pipefail
+          mkdir -p "$GAME_DIR" "$WORK_DIR" "$(dirname "$IPA_PATH")"
+
+          case "$BUILD_TYPE" in
+            bc)
+              echo "Building through the BC path."
+              unset DM_NO_BC_ASTC || true
+              ;;
+            no-bc)
+              echo "Building through the No-BC texture conversion path."
+              export DM_NO_BC_ASTC=all
+              ;;
+            *)
+              echo "::error::Invalid build_type: $BUILD_TYPE"
+              exit 1
+              ;;
+          esac
+
+          case "$ROMFS_MODE" in
+            single) ROMFS_ARG=bundle ;;
+            split)  ROMFS_ARG=separate ;;
+            *)
+              echo "::error::Invalid romfs_mode: $ROMFS_MODE"
+              exit 1
+              ;;
+          esac
+
+          # Keep NXNative's normal Increased Memory Limit entitlement behavior.
+          # Only the separate SDK-wide address-region patches are disabled above.
+          unset DM_ENTITLEMENTS || true
+
+          "$RUNNER_TEMP/nx-venv/bin/python" scripts/build_ipa_from_nsp.py \
+            "$GAME_DIR" \
+            -k "$RUNNER_TEMP/prod.keys" \
+            --allow-other-metal \
+            --romfs "$ROMFS_ARG" \
+            --keep-extracted \
+            --work-dir "$WORK_DIR" \
+            -o "$IPA_PATH" 2>&1 | tee "$BUILD_LOG"
+
+          test -s "$IPA_PATH" || {
+            echo "::error::NXNative did not produce the IPA"
+            exit 1
+          }
+
+          "$RUNNER_TEMP/nx-venv/bin/python" - "$IPA_PATH" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          ipa = Path(sys.argv[1])
+          try:
+              with zipfile.ZipFile(ipa) as archive:
+                  bad = archive.testzip()
+                  if bad:
+                      raise SystemExit(f"IPA ZIP validation failed at {bad}")
+                  names = archive.namelist()
+                  if not any(name.startswith("Payload/") and name.endswith(".app/Info.plist") for name in names):
+                      raise SystemExit("IPA is missing Payload/<app>.app/Info.plist")
+          except zipfile.BadZipFile as error:
+              raise SystemExit(f"IPA is not a valid ZIP archive: {error}")
+          print(f"Validated IPA archive: {ipa} ({ipa.stat().st_size:,} bytes)")
+          PY
+
+          # NXNative's default app label comes from the base package's control metadata.
+          # Read the built app's Info.plist so filenames are metadata-derived, not guessed.
+          "$RUNNER_TEMP/nx-venv/bin/python" - "$IPA_PATH" "$GITHUB_OUTPUT" <<'PY'
+          import plistlib
+          import re
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          ipa_path = Path(sys.argv[1])
+          output_path = Path(sys.argv[2])
+          labels = []
+          with zipfile.ZipFile(ipa_path) as archive:
+              for member in archive.namelist():
+                  if member.startswith("Payload/") and member.endswith(".app/Info.plist"):
+                      info = plistlib.loads(archive.read(member))
+                      label = (info.get("CFBundleDisplayName") or info.get("CFBundleName") or "").strip()
+                      if label:
+                          labels.append(label)
+          if len(labels) != 1:
+              raise SystemExit(f"Expected exactly one app display name in the IPA; found {labels!r}")
+          game_name = labels[0]
+          game_name = " ".join(game_name.split())
+          safe_name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", game_name)
+          safe_name = re.sub(r"\s+", " ", safe_name).strip(" .")
+          if not safe_name:
+              raise SystemExit(f"Detected game name cannot be used as a filename: {game_name!r}")
+          ipa_name = safe_name + ".ipa"
+          with output_path.open("a", encoding="utf-8") as output:
+              output.write(f"game_name={game_name}\n")
+              output.write(f"ipa_name={ipa_name}\n")
+          print(f"Detected game name from IPA metadata: {game_name}")
+          print(f"Google Drive IPA filename: {ipa_name}")
+          PY
+
+          if [[ "$ROMFS_MODE" == "split" ]]; then
+            python3 - "$BUILD_LOG" "$GITHUB_ENV" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          log_path, github_env = map(Path, sys.argv[1:])
+          marker = "game files: separate (DM_COPY_ROMFS=NO), left out of the app; the image stays at "
+          matches = [
+              Path(line.split(marker, 1)[1].strip())
+              for line in log_path.read_text(errors="replace").splitlines()
+              if marker in line
+          ]
+          if not matches:
+              raise SystemExit("NXNative did not report the separate RomFS image path")
+          romfs_image = matches[-1].expanduser().resolve()
+          if not romfs_image.is_file() or romfs_image.stat().st_size == 0:
+              raise SystemExit(f"Separate RomFS image is missing or empty: {romfs_image}")
+          with github_env.open("a", encoding="utf-8") as output:
+              output.write(f"ROMFS_IMAGE={romfs_image}\n")
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"romfs_image={romfs_image}\n")
+          print(f"Verified RomFS.img: {romfs_image} ({romfs_image.stat().st_size:,} bytes)")
+          PY
+          else
+            echo "Single-IPA mode selected; game data is bundled inside the IPA."
+          fi
+
+      - name: Verify Another Crab's Treasure memory profile
+        if: success() && steps.detect-game.outputs.title_id == '0100A21017C42000'
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GAME_DIR: ${{ runner.temp }}/nxnative-universal/game-files
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+
+          title_id = os.environ["TITLE_ID"].strip().upper()
+          if title_id != "0100A21017C42000":
+              raise SystemExit("Memory verification was invoked for the wrong game.")
+          roots = [
+              Path(os.environ["GITHUB_WORKSPACE"]) / "nxnative/dm/games" / title_id / "game.tsv",
+              Path(os.environ["WORK_DIR"]) / "profile" / title_id / "game.tsv",
+              Path(os.environ["GAME_DIR"]) / f"{title_id}_build" / "profile" / title_id / "game.tsv",
+          ]
+          profiles = [path for path in roots if path.is_file()]
+          if not profiles:
+              raise SystemExit("No Another Crab's Treasure game.tsv found; refusing to upload an unverified profile.")
+          expected = {"mem_reserve": "0x200000000", "mem_alias": "0x1d8000000"}
+          for path in profiles:
+              values = {}
+              for line in path.read_text(encoding="utf-8").splitlines():
+                  fields = line.split("\t")
+                  if len(fields) >= 2 and fields[0] in (*expected, "mem_stack", "app_pool"):
+                      if fields[0] in values:
+                          raise SystemExit(f"Duplicate {fields[0]} entry in {path}")
+                      values[fields[0]] = fields[1].strip().lower()
+              for key, value in expected.items():
+                  if values.get(key) != value:
+                      raise SystemExit(f"{path}: {key}={values.get(key)!r}; expected {value}")
+              for key in ("mem_stack", "app_pool"):
+                  if not values.get(key):
+                      raise SystemExit(f"{path}: {key} is missing or empty")
+              print(f"Verified {path}")
+              for key in ("mem_reserve", "mem_alias", "mem_stack", "app_pool"):
+                  print(f"  {key} = {values[key]}")
+          PY
+
+      - name: Check build-cache size
+        id: cache-size
+        if: success()
+        env:
+          WORK_DIR: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+        run: |
+          set -euo pipefail
+          if [[ ! -d "$WORK_DIR" ]]; then
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "No reusable NXNative work folder was produced."
+            exit 0
+          fi
+          size_kib="$(du -sk "$WORK_DIR" | awk '{print $1}')"
+          max_kib=8388608  # 8 GiB; leave room under GitHub Free's 10 GB repository cache quota.
+          echo "Build workspace size: $((size_kib / 1024)) MiB"
+          if (( size_kib <= max_kib )); then
+            echo "eligible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "eligible=false" >> "$GITHUB_OUTPUT"
+            echo "Workspace exceeds the 8 GiB cache safety limit; it will not be saved to GitHub cache."
+          fi
+
+      - name: Save NXNative build workspace cache
+        if: success() && steps.build-cache.outputs.cache-hit != 'true' && steps.cache-size.outputs.eligible == 'true'
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace
+          key: nxnative-${{ steps.detect-game.outputs.title_id }}-${{ inputs.build_type }}-${{ inputs.romfs_mode }}-${{ steps.download.outputs.inputs_hash }}-${{ steps.source.outputs.commit }}
+
+      - name: Upload IPA and replace existing Drive files
+        if: success()
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+          OUTPUT_FOLDER_ID: ${{ steps.download.outputs.output_folder_id }}
+          IPA_NAME: ${{ steps.build-ipa.outputs.ipa_name }}
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          ROMFS_NAME: ${{ env.ROMFS_NAME }}
+          ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
+          INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+        run: |
+          set -euo pipefail
+          test -n "$OUTPUT_FOLDER_ID" || { echo "::error::Output folder ID was not resolved"; exit 1; }
+          test -s "$IPA_PATH" || { echo "::error::No validated IPA is available"; exit 1; }
+          if [[ "$ROMFS_MODE" == "split" ]]; then
+            test -s "$ROMFS_IMAGE" || { echo "::error::Separate RomFS image is missing or empty"; exit 1; }
+          fi
+
+          "$RUNNER_TEMP/nx-venv/bin/python" - <<'PY'
+          import hashlib
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          from pathlib import Path
+
+          TOKEN = {"value": None, "time": 0.0}
+          FOLDER = os.environ["OUTPUT_FOLDER_ID"].strip()
+          TITLE_ID = os.environ["TITLE_ID"]
+          INPUTS_HASH = os.environ["INPUTS_HASH"]
+          BUILD_TYPE = os.environ["BUILD_TYPE"]
+
+          def access_token():
+              if TOKEN["value"] and time.time() - TOKEN["time"] < 2400:
+                  return TOKEN["value"]
+              form = urllib.parse.urlencode({
+                  "client_id": os.environ["GOOGLE_CLIENT_ID"].strip(),
+                  "client_secret": os.environ["GOOGLE_CLIENT_SECRET"].strip(),
+                  "refresh_token": os.environ["GOOGLE_REFRESH_TOKEN"].strip(),
+                  "grant_type": "refresh_token",
+              }).encode()
+              request = urllib.request.Request("https://oauth2.googleapis.com/token", data=form)
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  TOKEN["value"] = json.load(response)["access_token"]
+              TOKEN["time"] = time.time()
+              return TOKEN["value"]
+
+          def api_json(url, method="GET", body=None):
+              headers = {"Authorization": "Bearer " + access_token()}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  headers["Content-Type"] = "application/json; charset=UTF-8"
+              request = urllib.request.Request(url, data=data, headers=headers, method=method)
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  payload = response.read()
+                  return json.loads(payload) if payload else {}
+
+          def list_folder():
+              params = {
+                  "q": "'%s' in parents and trashed=false" % FOLDER.replace("'", "\\'"),
+                  "fields": "nextPageToken,files(id,name,size,md5Checksum,modifiedTime,appProperties)",
+                  "pageSize": 1000,
+                  "orderBy": "modifiedTime desc",
+                  "supportsAllDrives": "true",
+                  "includeItemsFromAllDrives": "true",
+              }
+              found = []
+              while True:
+                  url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+                  page = api_json(url)
+                  found.extend(page.get("files", []))
+                  next_token = page.get("nextPageToken")
+                  if not next_token:
+                      return found
+                  params["pageToken"] = next_token
+
+          def exact_files(name):
+              return [item for item in list_folder() if item.get("name") == name]
+
+          def output_candidates(remote_name, title_scoped):
+              files = list_folder()
+              if not title_scoped:
+                  return [item for item in files if item.get("name") == remote_name]
+              if remote_name == os.environ["ROMFS_NAME"]:
+                  return [item for item in files if item.get("name") == remote_name]
+              return [item for item in files if item.get("name", "").lower().endswith(".ipa")]
+
+          def trash_duplicates(name, keep_id, title_scoped=False):
+              for item in output_candidates(name, title_scoped):
+                  if item["id"] == keep_id:
+                      continue
+                  if title_scoped and item.get("appProperties", {}).get("nxnative_title_id") != TITLE_ID:
+                      continue
+                  url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true" % item["id"]
+                  api_json(url, method="PATCH", body={"trashed": True})
+                  print(f"Moved duplicate output for {name} to Drive trash: {item['id']}")
+
+          CHUNK_SIZE = 64 * 1024 * 1024  # multiple of Google's 256 KiB resumable-upload granularity.
+
+          def upload_replace(local_path, remote_name, app_properties):
+              local_path = Path(local_path)
+              size = local_path.stat().st_size
+              md5 = hashlib.md5()
+              with local_path.open("rb") as source:
+                  for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+                      md5.update(chunk)
+              local_md5 = md5.hexdigest()
+
+              title_scoped = remote_name == os.environ["ROMFS_NAME"] or remote_name.lower().endswith(".ipa")
+              candidates = output_candidates(remote_name, title_scoped)
+              same_name = [item for item in candidates if item.get("name") == remote_name]
+              if title_scoped:
+                  tagged_current = [
+                      item for item in candidates
+                      if item.get("appProperties", {}).get("nxnative_title_id") == TITLE_ID
+                  ]
+                  untagged_same_name = [
+                      item for item in same_name
+                      if item.get("appProperties", {}).get("nxnative_title_id") in (None, "")
+                  ]
+                  tagged_other_same_name = [
+                      item for item in same_name
+                      if item.get("appProperties", {}).get("nxnative_title_id") not in (None, "", TITLE_ID)
+                  ]
+                  if tagged_current:
+                      target = tagged_current[0]
+                  elif untagged_same_name:
+                      raise RuntimeError(
+                          f"The output folder contains an untagged {remote_name}; its game cannot be verified, "
+                          "so the workflow will not overwrite it."
+                      )
+                  elif tagged_other_same_name:
+                      raise RuntimeError(
+                          f"The output folder contains {remote_name} tagged for another game; refusing to overwrite it."
+                      )
+                  else:
+                      target = None
+              else:
+                  target = same_name[0] if same_name else None
+              if target and target.get("md5Checksum", "").lower() == local_md5.lower():
+                  url = "https://www.googleapis.com/drive/v3/files/%s?supportsAllDrives=true" % target["id"]
+                  api_json(url, method="PATCH", body={"name": remote_name, "appProperties": app_properties})
+                  print(f"Unchanged {remote_name}: keeping the existing Drive file (MD5 matches).")
+                  trash_duplicates(remote_name, target["id"], title_scoped=title_scoped)
+                  return target["id"]
+
+              metadata = {"name": remote_name, "appProperties": app_properties}
+              if target:
+                  endpoint = "https://www.googleapis.com/upload/drive/v3/files/%s?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties" % target["id"]
+                  method = "PATCH"
+              else:
+                  metadata["parents"] = [FOLDER]
+                  endpoint = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,size,md5Checksum,appProperties"
+                  method = "POST"
+
+              request = urllib.request.Request(
+                  endpoint,
+                  data=json.dumps(metadata).encode(),
+                  method=method,
+                  headers={
+                      "Authorization": "Bearer " + access_token(),
+                      "Content-Type": "application/json; charset=UTF-8",
+                      "X-Upload-Content-Type": "application/octet-stream",
+                      "X-Upload-Content-Length": str(size),
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=120) as response:
+                  session_url = response.headers.get("Location")
+              if not session_url:
+                  raise RuntimeError("Google Drive did not return a resumable upload URL")
+
+              def send(data, content_range):
+                  req = urllib.request.Request(
+                      session_url,
+                      data=data,
+                      method="PUT",
+                      headers={
+                          "Authorization": "Bearer " + access_token(),
+                          "Content-Length": str(len(data)),
+                          "Content-Range": content_range,
+                      },
+                  )
+                  try:
+                      with urllib.request.urlopen(req, timeout=900) as response:
+                          return response.status, response.read(), response.headers
+                  except urllib.error.HTTPError as error:
+                      if error.code == 308:
+                          return 308, b"", error.headers
+                      raise
+
+              def next_offset(headers):
+                  value = headers.get("Range", "")
+                  return int(value.rsplit("-", 1)[1]) + 1 if value else 0
+
+              offset = 0
+              result = None
+              with local_path.open("rb") as source:
+                  while offset < size:
+                      source.seek(offset)
+                      chunk = source.read(min(CHUNK_SIZE, size - offset))
+                      if not chunk:
+                          raise RuntimeError(f"Unexpected end of file while uploading {remote_name}")
+                      end = offset + len(chunk) - 1
+                      for attempt in range(1, 7):
+                          try:
+                              status, body, headers = send(chunk, f"bytes {offset}-{end}/{size}")
+                              if status in (200, 201):
+                                  result = json.loads(body)
+                                  offset = size
+                              else:
+                                  offset = next_offset(headers)
+                              break
+                          except Exception as error:
+                              print(f"{remote_name}: upload attempt {attempt}/6 failed: {error}", flush=True)
+                              if attempt == 6:
+                                  raise
+                              time.sleep(5 * attempt)
+                              status, body, headers = send(b"", f"bytes */{size}")
+                              if status in (200, 201):
+                                  result = json.loads(body)
+                                  offset = size
+                              else:
+                                  offset = next_offset(headers)
+                      print(f"{remote_name}: uploaded {offset:,} / {size:,} bytes", flush=True)
+                      if result is not None:
+                          break
+
+              if result is None:
+                  raise RuntimeError(f"Drive upload ended without a completed response for {remote_name}")
+              print(f"Drive file replaced/uploaded: {remote_name} (ID {result.get('id', 'unknown')})")
+              trash_duplicates(remote_name, result["id"], title_scoped=title_scoped)
+              return result["id"]
+
+          # In split mode, put the matching game-data image in Drive first.
+          # The old IPA is not replaced until the new IPA and its RomFS upload succeed.
+          if os.environ["ROMFS_MODE"] == "split":
+              romfs_props = {
+                  "nxnative_title_id": TITLE_ID,
+                  "nxnative_inputs_hash": INPUTS_HASH,
+                  "nxnative_build_type": BUILD_TYPE,
+                  "nxnative_romfs_mode": "split",
+              }
+              upload_replace(os.environ["ROMFS_IMAGE"], os.environ["ROMFS_NAME"], romfs_props)
+          elif os.environ["ROMFS_MODE"] != "single":
+              raise RuntimeError("Unexpected ROMFS_MODE: " + repr(os.environ["ROMFS_MODE"]))
+
+          ipa_props = {
+              "nxnative_title_id": TITLE_ID,
+              "nxnative_inputs_hash": INPUTS_HASH,
+              "nxnative_build_type": BUILD_TYPE,
+          }
+          upload_replace(os.environ["IPA_PATH"], os.environ["IPA_NAME"], ipa_props)
+          PY
+
+      - name: Report detected game profile memory settings
+        if: always()
+        env:
+          TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+        run: |
+          set -euo pipefail
+          PROFILE="nxnative/dm/games/${TITLE_ID:-unknown}/game.tsv"
+          if [[ -f "$PROFILE" ]]; then
+            echo "NXNative profile memory settings:"
+            awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+          else
+            PROFILE="$RUNNER_TEMP/nxnative-universal/game-files/nxnative-workspace/profile/${TITLE_ID:-unknown}/game.tsv"
+            if [[ -f "$PROFILE" ]]; then
+              echo "NXNative generated profile memory settings:"
+              awk -F '\t' '$1 == "mem_reserve" || $1 == "mem_alias" || $1 == "mem_stack" || $1 == "app_pool" { print $1 " = " $2 }' "$PROFILE"
+            else
+              echo "No committed or workspace-generated game.tsv profile was found for ${TITLE_ID:-unknown}."
+            fi
+          fi
+          if [[ "$TITLE_ID" == "0100A21017C42000" ]]; then
+            echo "Another Crab's Treasure-only profile override: mem_reserve=0x200000000; mem_alias=0x1d8000000."
+          else
+            echo "No workflow memory override applied; NXNative's game profile/defaults are retained."
+          fi
+          echo "SDK-wide address-region patches: disabled by this workflow."
+          echo "Increased Memory Limit entitlement: NXNative default behavior retained."
+
+      - name: Create build report
+        if: always()
+        env:
+          BUILD_RESULT: ${{ job.status }}
+          BUILD_TYPE: ${{ inputs.build_type }}
+          ROMFS_MODE: ${{ inputs.romfs_mode }}
+          CACHE_HIT: ${{ steps.build-cache.outputs.cache-hit }}
+          CACHE_MATCHED_KEY: ${{ steps.build-cache.outputs.cache-matched-key }}
+          CACHE_ELIGIBLE: ${{ steps.cache-size.outputs.eligible }}
+          PYTHON_DEPS_CACHE_HIT: ${{ steps.python-deps-cache.outputs.cache-hit }}
+          PYTHON_DEPS_CACHE_VALID: ${{ steps.python-deps-check.outputs.valid }}
+          HOMEBREW_CACHE_HIT: ${{ steps.homebrew-cache.outputs.cache-hit }}
+          PACKAGE_COUNT: ${{ steps.download.outputs.package_count }}
+          ROMFS_DETECTED: ${{ steps.drive-outputs.outputs.romfs_detected }}
+          ROMFS_METADATA_MATCH: ${{ steps.drive-outputs.outputs.romfs_metadata_match }}
+          EXISTING_IPA_DETECTED: ${{ steps.drive-outputs.outputs.existing_ipa_detected }}
+          INPUTS_HASH: ${{ steps.download.outputs.inputs_hash }}
+          IPA_PATH: ${{ runner.temp }}/nxnative-universal/game-output.ipa
+          ROMFS_IMAGE: ${{ steps.build-ipa.outputs.romfs_image }}
+          TARGET_TITLE_ID: ${{ steps.detect-game.outputs.title_id }}
+          GAME_NAME: ${{ steps.build-ipa.outputs.game_name }}
+        run: |
+          set -euo pipefail
+          REPORT="$RUNNER_TEMP/nxnative-universal/build-report.txt"
+          mkdir -p "$(dirname "$REPORT")"
+          START=0
+          [[ -f "$RUNNER_TEMP/nxnative-universal/start-time.txt" ]] && START="$(cat "$RUNNER_TEMP/nxnative-universal/start-time.txt")"
+          NOW="$(date +%s)"
+          DURATION=unknown
+          if [[ "$START" =~ ^[0-9]+$ ]]; then DURATION="$((NOW - START)) seconds"; fi
+          IPA_SIZE=not-produced
+          [[ -s "$IPA_PATH" ]] && IPA_SIZE="$(du -h "$IPA_PATH" | awk '{print $1}')"
+          ROMFS_SIZE=not-produced
+          [[ -n "${ROMFS_IMAGE:-}" && -s "$ROMFS_IMAGE" ]] && ROMFS_SIZE="$(du -h "$ROMFS_IMAGE" | awk '{print $1}')"
+          CACHE_STATUS=miss
+          [[ "${CACHE_HIT:-}" == "true" ]] && CACHE_STATUS=exact-hit
+          [[ -n "${CACHE_MATCHED_KEY:-}" && "${CACHE_HIT:-}" != "true" ]] && CACHE_STATUS=restored-previous-cache
+          [[ "${CACHE_ELIGIBLE:-}" == "false" ]] && CACHE_STATUS="$CACHE_STATUS; workspace-too-large-to-save"
+
+          {
+            echo "NXNative build report"
+            echo "====================="
+            echo "Result: ${BUILD_RESULT:-unknown}"
+            echo "Requested game: automatically detected from package metadata"
+            echo "Detected game name: ${GAME_NAME:-not-detected}"
+            echo "Detected target title ID: ${TARGET_TITLE_ID:-not-detected}"
+            echo "App label: ${GAME_NAME:-not-detected}"
+            echo "Texture path: ${BUILD_TYPE:-unknown}"
+            echo "RomFS output mode: ${ROMFS_MODE:-unknown}"
+            echo "Detected game package files: ${PACKAGE_COUNT:-not-determined}"
+            echo "Existing RomFS.img found in Drive: ${ROMFS_DETECTED:-not-determined}"
+            echo "Existing RomFS metadata exactly matches the detected title/input set: ${ROMFS_METADATA_MATCH:-not-determined}"
+            echo "Existing IPA found for replacement: ${EXISTING_IPA_DETECTED:-not-determined}"
+            echo "GitHub build-workspace cache: $CACHE_STATUS"
+            echo "Python dependency environment cache hit: ${PYTHON_DEPS_CACHE_HIT:-false}"
+            echo "Python dependency environment valid after restore: ${PYTHON_DEPS_CACHE_VALID:-not-checked}"
+            echo "Homebrew download cache hit: ${HOMEBREW_CACHE_HIT:-false}"
+            echo "Input fingerprint: ${INPUTS_HASH:-not-determined}"
+            echo "IPA size: $IPA_SIZE"
+            echo "Separate RomFS size: $ROMFS_SIZE"
+            echo "Elapsed workflow time: $DURATION"
+            echo "SDK-wide address-region patches: disabled"
+            echo "Increased Memory Limit entitlement: NXNative default behavior retained"
+            echo "Memory profile selection: automatic; only known game-specific overrides are applied"
+            if [[ "${TARGET_TITLE_ID:-}" == "0100A21017C42000" ]]; then
+              echo "Another Crab's Treasure override: mem_reserve=0x200000000; mem_alias=0x1d8000000"
+            fi
+            echo "RomFS reuse note: the matching NXNative build workspace is restored from GitHub Actions cache so NXNative can reuse its extracted files, RomFS, and reusable build outputs. The Drive RomFS.img is the separate install image. If the workspace cache is unavailable or the inputs changed, NXNative reruns the stages required by its own fingerprints."
+            echo
+            echo "Compatibility note: a successful IPA build does not guarantee that the detected game will boot or run correctly. NXNative may survey the package and use a provisional profile if no game profile is available."
+            if [[ "${BUILD_RESULT:-}" != "success" && -f "$RUNNER_TEMP/nxnative-universal/build.log" ]]; then
+              echo
+              echo "Last build-log lines:"
+              tail -n 100 "$RUNNER_TEMP/nxnative-universal/build.log"
+            fi
+          } > "$REPORT"
+
+          cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build report written to $REPORT"
+
+      - name: Upload build report and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nxnative-universal-build-report-and-logs
+          path: |
+            ${{ runner.temp }}/nxnative-universal/build-report.txt
+            ${{ runner.temp }}/nxnative-universal/build.log
+            ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/logs/**
+            ${{ runner.temp }}/nxnative-universal/game-files/nxnative-workspace/profile/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary keys
+        if: always()
+        run: rm -f "$RUNNER_TEMP/prod.keys"
