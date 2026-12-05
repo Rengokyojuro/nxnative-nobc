@@ -81,7 +81,8 @@ Four fallbacks in one file, `dm/gfx/nvn/nvn_nobc_sparse.inc`, included by `nvn_m
 
 1. `grep -n "no-bc:" dm/gfx/nvn/nvn_mtl.m` still lists every hook of section 4 (23 lines at the time of writing); `grep -c nobc_ dm/gfx/nvn/nvn_nobc_sparse.inc` is not zero.
 2. The refusal grep of section 3.
-3. `DM_GAME=010040801A4C8000 python3 dm/ios/tools/compile_check.py` (349 files, 0 failed), `python3 dm/tools/tests/test_docs.py`, `test_nsp_chain.py`, `test_env_switches.py`, `test_launcher_settings.py`.
+   The Discord activity hooks too (fork-only, not a no-BC fallback): `git grep -n "fork: discord" -- dm/ios` lists three lines, two in `build_ipa.sh` and one in `front_ios.m` ([Discord activity](fork-discord.md#merges)).
+3. `DM_GAME=010040801A4C8000 python3 dm/ios/tools/compile_check.py` (350 files with the fork's DiscordPresence.mm, 0 failed), `python3 dm/tools/tests/test_docs.py`, `test_nsp_chain.py`, `test_env_switches.py`, `test_launcher_settings.py`.
 4. Regenerate the tables after a conflict: `python3 dm/tools/docs_patches.py`, `python3 dm/tools/docs_symptoms.py`.
 5. The tests with their counts above, native, one `make` at a time; then the forced no-BC ones. A new count is a change to explain, not to accept.
 6. A new shader chain or profile input means full Mac and iOS shader rebuilds before a game run; `shader_pairs.tsv` of Nine Sols (a profile only this branch has) may need the new split's order (`build_ipa_from_nsp.py` stops with the difference).

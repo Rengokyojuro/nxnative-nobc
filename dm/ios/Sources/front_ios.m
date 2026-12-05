@@ -220,6 +220,7 @@ static void launcher_done(void) { [g_root startGame]; }
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
+    { extern void dm_discord_game_started(void); dm_discord_game_started(); }   // fork: discord (DiscordPresence.mm, docs/fork-discord.md)
     front_ios_boot();
 }
 - (void)viewDidLayoutSubviews {
