@@ -35,6 +35,28 @@ On the Mac: the language list, the title screen, the opening story and the first
 
 - With `DM_AUDIO=1` on the Mac the first room's music plays: 0 underruns after the boot's first 194 padded callbacks.
 
+## Controls
+
+Players found the 2D layout's left stick uncomfortable at the screen edge; the touch controls of every game can now be moved, resized and faded in game, and the left stick can float (gear menu, Edit Touch Controls, `DmGamepad.m`). Built and compile-checked; not yet tested on the iPhone.
+
+The game's actions and default bindings, from its own CONTROLS screen (Options, read on the Mac with `DM_CTL`) and `translations.ini` (IDs 2004–2015). It takes input through the GameMaker "Input" library (its verbs in `game.win`: `jump attack special dodge interact slingshot heal map pause`, `aim_*` and the four directions).
+
+| Action | Switch |
+|---|---|
+| Move / aim | left stick |
+| Jump (hold: climb, hover, fly) | A |
+| Attack | Y |
+| Special attack (throw a flaming vessel) | B |
+| Interact | X |
+| Dodge / slide | R |
+| Slingshot (hold, release) | ZR |
+| Heal (hold, release on the marker) | L |
+| Map | − |
+| Pause | + |
+| Slam (in the air; then hold Jump to soar) | left stick down + Y |
+
+ZL has no action. Unconfirmed: the map screen's own buttons (scroll, zoom, markers, map style) and which stick the `aim_*` verbs read.
+
 ## Found on this game
 
 General host changes first needed here; each applies to every game on the same SDK or path:
