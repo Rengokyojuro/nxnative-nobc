@@ -359,7 +359,7 @@ $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
-$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_sf: t_sf.c ../hle_sf.c ../hle_irs.c ../hle_hid_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
 $(B)/t_audren_sv: t_audren_sv.c ../hle_sf.c ../hle_audren_sv.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. $(GINC) -o $@ t_audren_sv.c
@@ -567,7 +567,9 @@ $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn
 .PHONY: memory memory-tsan memory-dirty memory-profile
 memory: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx $(B)/t_svc_memory_ounce $(B)/t_svc_memory_ounce_unlimited $(B)/t_svc_memory_16k
 	$(B)/t_svc_memory
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
 	$(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_auto_nx
 	$(B)/t_svc_memory_ounce
@@ -576,6 +578,7 @@ memory: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_unlimited 
 	$(B)/t_svc_memory_16k
 memory-tsan: $(B)/t_svc_memory_tsan
 	$(B)/t_svc_memory_tsan
+	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
 memory-dirty: $(B)/t_svc_memory_dirty
 	$(B)/t_svc_memory_dirty
 memory-profile: $(B)/t_svc_memory

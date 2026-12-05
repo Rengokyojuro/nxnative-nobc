@@ -167,6 +167,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the guest gets the host's handle shifted left by 4, 16-byte aligned like an AArch64 heap block (`FH_OUT` / `FH_IN`). Each guest path resolver (`img_path`, `host_path_ex`, `set_guest_name`, `dir_snapshot`) turns backslashes into slashes first, so overlays, `..` and guest names see the same path (`hle_fs.c`; `dm/host/tests/t_fs.c`).
 - **Found on:** Metroid Prime 4: Beyond (SDK 19; bring-up in [issue #229](https://github.com/seedds/nxnative/issues/229), from [PR #513](https://github.com/seedds/nxnative/pull/513)); not in the games table yet.
 
+### A duplicate save mount loses its name during a write
+
+- **Symptom:** DOOM Eternal intermittently reports `Save Failed '16'` when a checkpoint and the player profile save at the same time. Renaming `save.dat.tmp` reports that the path is missing.
+- **Cause:** Two callers mounted `savedir` over the same transaction. The host returned success for both, so either caller could release the mount while the other still needed its paths.
+- **Fix:** A writable save mount whose name is already registered returns `ResultMountNameAlreadyExists` (`0x7802`). The first caller retains the mount and its transaction until it unmounts.
+- **Check:** `dm/host/tests/t_fs.c` checks a repeat mount on the same save. `t_fs_case.c` checks that a writable mount cannot replace the same read-only name. The Mac 60 fps run completed both campaign autosaves.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md).
+
 ### Saves named before backslash paths
 
 - **Symptom:** after a rebuild, a game shows every file of its file select as new, while its save folder holds names that start with a backslash (`\savedata0.bin`, `\screenshot0.bin`).
@@ -1152,6 +1160,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** while the game window is key, `front_mac.m` holds a second activity with `NSActivityIdleDisplaySleepDisabled` (`display_awake`; `pmset -g assertions` shows `PreventUserIdleDisplaySleep` "NxNative active game window"). `input_release` lets go of it when the window loses focus or is minimized, `input_resume` takes it again, and startup takes it if the window became key before the focus observers were installed. Windowless runs never hold it. An explicit lock or sleep still works, and no input is synthesized.
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) on the Mac, controller play; every game on the Mac (general); [PR #741](https://github.com/seedds/nxnative/pull/741).
 
+### Mac audio keeps the game active out of focus
+
+- **Symptom:** after switching away from a game on the Mac, the picture can stop while the game still uses CPU.
+- **Cause:** losing focus normally tells the game about the window change (`OutOfFocus`), and unlike iOS, macOS does not suspend background desktop apps. Even when the game stops presenting, Core Audio continues to consume buffers (and ordinary audio suspension replaces the device with a silent sink that keeps its 5 ms pace), `audren` keeps polling, and guest threads keep advancing across clock reads and `SleepThread` loops.
+- **Fix:** enable [Pause when the game window loses focus](../settings.md#pause-when-the-game-window-loses-focus) (`DM_PAUSE_ON_FOCUS_LOSS=1` or **Window › Pause When Unfocused**). The Mac host drains graphics work, pauses host audio renderers (`dm_audren_pause`), stops both Core Audio and the silent sink without clearing queued audio (`dm_audio_pause`), freezes the guest clock while parking guest threads at counter reads, SVC returns, and spin-wait gates (`DM_CLOCK_MAC_FOCUS`), and releases its idle-system-sleep activity. It restores these in reverse order when the game window becomes key again.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md).
+
 ### Mac menu bar over the fullscreen game
 
 - **Symptom:** in fullscreen, the menu bar shows at the top of the game's screen whenever the game is the active app (a click on it, a controller in use), and goes away when another app on another screen is active. The system setting is "In Full Screen Only".
@@ -1193,6 +1208,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_sf` covers valid and invalid processor starts and checks the shared status after those starts. `t_svc_memory` checks mapping metadata, physical-map conflicts, unmap/reuse and transfer-buffer backing. `t_system_event` checks typed transfer-handle lookup and close. Rayman Legends's legacy audio client called SVC `0x15` once in each 25-second baseline and candidate boot and reached its frame loop in both on M4 Pro/macOS 27.2.1. L.A. Noire 1.2 reached the frame loop with audio in the windowed startup test. Its command 307 request (player index 0, gain 2) returned `0` on the Mac host and in both firmware replays. A headless boot with the other start handlers enabled also reached the frame loop.
 - `t_sf` also covers the four state and control requests, including the untouched receive buffer, per-camera pending checks and function level, and release on suspend, stop and deactivation. `t_svc_memory` checks that closing the guest handle leaves the service mapping live and that releasing the mapping lets the backing be unmapped. L.A. Noire 1.2 reached the frame loop in a 25-second headless boot on M4 Pro/macOS 27.2.1 with the state and control handlers enabled. Its startup exercised commands 302, 304, 307 and 311.
 - **Found on:** [L.A. Noire 1.2](../../dm/games/0100830004FB6000/README.md) ([NX2Apple issue #1386](https://github.com/LNPANDY/NX2Apple/issues/1386)).
+
+### Direct `hid` connection for statically linked JCMS
+
+- **Symptom:** `[RED] sf: the game connects to service hid itself, which the host does not serve`, followed immediately by `CRASH sig=11 addr=0` inside `main` (`main+0x87266c` on Donkey Kong Bananza 1.0, `x19` = 16 KiB buffer, `x20` = `0x4000`, `x21` = transfer-memory handle, `x22` = `0`).
+- **Cause:** on SDK 19.3.x Ounce builds (verified in SDK 19.3.7's `sdk` and Donkey Kong Bananza 1.0's SDK 19.3.2 crash registers), `nn::hid::InitializeJcms` and the other JCMS user APIs are statically linked into `main` rather than exported by `sdk`, so the `HLE_FORCE` hooks in `hle_hid.c` never intercept them. `detail::InitializeJcms` calls `sdk`'s `CreateHidServerProxy` (`"hid"`), which left `IHidServer*` (`x22`) null when `ConnectToHipcService("hid")` returned `0xe15`. After `IHidServer::InitializeJcms`, `detail::InitializeJcms` also activates `AppletResourceHolder` (`CreateAppletResource` → `IAppletResource::GetSharedMemoryHandle`, `0x40000` bytes).
+- **Fix:** `hle_hid_sv.c` registers `SF_SERVICE("hid", ...)` for `IHidServer` commands `0` (`CreateAppletResource` → moved `hid:ar` session whose command `0` returns a read-only `0x40000`-byte zeroed shared-memory handle via `hle_new_readonly_shmem`), `0xc26` (`InitializeJcms`: maps the `ReadOnly` transfer-memory handle via `hle_map_transfer_memory` and zeroes it after `dm_guest_write_prepare` so statically linked `GetJcmsStates` reads `count == 0`), `0xc27` (`FinalizeJcms`: releases the mapping), and `0xc28` / `0xc29` (`StartJcms` / `StopJcms`). Every other `hid` or `hid:ar` command logs `[RED]` and returns `0xf601`. Command numbers and wire layouts match across SDK 19.3.7, 20.5.13, and 21.
+- **Open:** live Joy-Con 2 mouse samples (`dm_joy_mouse`) are not written into the statically linked JCMS transfer ring (its SDK 19.3.2 ring layout was not inspected directly), and Donkey Kong Bananza 1.0 itself awaits reporter retest on upstream `main`.
+- **Check:** `t_sf` covers `hid` and `hid:ar` session creation, `0x40000` shared memory, ARUID/request validation, `InitializeJcms` transfer-memory mapping and zeroing, `StartJcms`/`StopJcms`, `FinalizeJcms` unmap, and unimplemented-command rejection.
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) (1.0 base game, SDK 19.3.2; [issue #3728](https://github.com/seedds/nxnative/issues/3728)).
 
 ## Software keyboard and applets
 
