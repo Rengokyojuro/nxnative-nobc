@@ -8,7 +8,7 @@ The game keeps its shaders in two encrypted IoStore libraries. The NSP script de
 
 The NPDM declares 20 MiB of system resource. The 15-second diagnostic boot saw the game map 0.47 GiB within the first 1.53 GiB of Unreal's 62 GiB region. With the profile's 4.375 GiB alias size, the shared Unreal region gate would give the engine 4.06 GiB. The game sets NVN near depth to zero.
 
-All 414 vertex shaders with dynamic buffer-texture arrays use the separate texture slots 0–10 and sampler slots 0–3 in c2. The profile enables the host's existing slot-array bindings. See [Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time).
+All 414 vertex shaders with dynamic buffer-texture arrays use the separate texture slots 0–10 and sampler slots 0–3 in c2, which the translator proves per shader for the host's slot-array bindings. See [Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time).
 
 ## Mac playtest
 
@@ -18,7 +18,16 @@ On first launch, select English, choose Yes and dismiss the autosave notice. Pre
 
 ## Frame rate
 
-The host counted 300 frames during 10 seconds of Fluffy's dialogue in the opening canyon (118–128 seconds from startup). That averaged 30.0 game fps, with a 33.33 ms median and a 33.98 ms 95th percentile. The development build used the game's native two-tick present interval on an Apple M6 Mac running macOS 27.2.1 and Xcode 27.2 (Metal 32023.922). The game output was 1920 × 1080 in a 1280 × 720 window drawable. The measurement used the host based on `041c0d837` and shader chain `70e34f20fce1`. The shader build used `--allow-other-metal` because that checkout's lock had no Metal compiler fingerprint.
+The profile defaults to 60 fps. The shared Unreal limiter sets both thread copies of `t.MaxFPS` to 60 and `rhi.SyncInterval` to one display tick. The rewriter found both names in the 1.0.0 and 1.0.1 executables at different addresses. The launcher's **Frame rate** setting offers 30 fps. Direct host runs can select the game's original timing with `DM_FPS_TARGET=0`. [Shared Unreal frame limiter](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+The 1.0.1 development build resumed the same canyon autosave and took a short walk at each rate. Both walks ended at the same spot by visual comparison. The engine had fixed frame stepping disabled. Both runs exited cleanly with no `[RED]` lines. Each measurement covers 10 seconds of standing still after the walk, using the host's game frame counter.
+
+| Timing | Game fps | Median frame time | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Stock (`DM_FPS_TARGET=0`) | 30.0 | 33.35 ms | 34.13 ms |
+| 60 fps (`DM_FPS_TARGET=60`) | 59.9 | 16.66 ms | 16.99 ms |
+
+The test ran on an Apple M6 Mac with macOS 27.2.1. The game output was 1920 × 1080 in a 1280 × 720 window drawable. The development host was based on `041c0d837` with shader chain `70e34f20fce1`. Its shaders were compiled with Xcode 27.2 (Metal 32023.922) using `--allow-other-metal` because that checkout's lock had no Metal compiler fingerprint.
 
 ## Found on this game
 
@@ -26,4 +35,4 @@ The host counted 300 frames during 10 seconds of Fluffy's dialogue in the openin
 
 ## Open
 
-- Standalone base build, player-controlled exploration, later areas, add-on gameplay and iPhone testing await validation. Final Mac and iOS builds were skipped.
+- Runtime validation of 1.0.0, combat, later areas, add-on gameplay and iPhone testing remain open. Final Mac and iOS builds were skipped.

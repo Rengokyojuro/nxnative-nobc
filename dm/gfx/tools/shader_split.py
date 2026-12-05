@@ -50,6 +50,7 @@
 #       {u32 control length, u32 code length, ?, ?}, code area, control section; see shadercache_nx
 #   · bnd2 (Criterion's Bundle 2: Need for Speed: Hot Pursuit Remastered's SHADERS.BNDL, Burnout Paradise Remastered's bundles): whole GLSLC outputs in its zlib resources, see bnd2_resources and bnd2_shaders
 #   · Heaps (Dead Cells): whole GLSLC outputs in base64 after the GLSL of the engine's shader cache (shaders.cache.nx), inside its PAK archive, see heaps_pak_files and heaps_shaders
+#   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
@@ -70,6 +71,7 @@
 #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
 #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
 #   · PPKG (Kylotonn's KT Engine, WRC Generations): LZ4-compressed .PFX effects containing NVN code areas followed by their control sections; see ppkg_shaders
+#   · BPAK (Jade, Beyond Good & Evil - 20th Anniversary Edition): LZ4-compressed .sbc records with separate NVN stages; see bpak_shaders
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
@@ -1543,8 +1545,17 @@ def cpk_shaders(path, rel, ents, out, trees):
     return pairs, deferred
 
 MDB1 = b'MDB1'   # job tag: Media.Vision's MVGL archives (mvgl.py)
+def mvgl_stem(name):
+    """Media.Vision MVGL paired shader stem: '<stem>_vp.shad' → (stem, 'vs'), '<stem>_fp.shad' → (stem, 'ps'), else None."""
+    low = name.lower()
+    if low.endswith(('_vp.shad', '_fp.shad')):
+        stem = name[:-8]
+        if stem and not stem.endswith(('\\', '/')):
+            return stem, 'vs' if low.endswith('_vp.shad') else 'ps'
+    return None
+
 def mvgl_jobs(files, parts=64):
-    """The .shad entries of every Media.Vision MVGL archive (MDB1, wide LZ4 or legacy doboz, mvgl.py), in balanced batches. Non-shader entries are skipped so multi-GB geometry/texture archives are not decompressed."""
+    """The .shad entries of every Media.Vision MVGL archive (MDB1, wide LZ4 or legacy doboz, mvgl.py), in balanced batches. Non-shader entries are skipped so multi-GB geometry/texture archives are not decompressed; matched <stem>_vp.shad / <stem>_fp.shad entries stay in the same batch for pairing."""
     import mvgl
     found, consumed, errors = [], set(), []
     for path, rel in files:
@@ -1558,21 +1569,32 @@ def mvgl_jobs(files, parts=64):
         if entries: found.append((path, rel, wide, entries))
     jobs, step = errors, max(sum(e[2] for _, _, _, es in found for e in es) // parts, 1)
     for path, rel, wide, entries in found:
-        batch, size = [], 0
+        groups = collections.defaultdict(list)
         for e in entries:
-            batch.append(e); size += e[2]
+            key = mvgl_stem(e[0])
+            groups[(key[0], 0) if key is not None else (e[0], 1)].append(e)
+        batch, size = [], 0
+        for _, group_entries in sorted(groups.items()):
+            batch.extend(group_entries); size += sum(e[2] for e in group_entries)
             if size >= step: jobs.append((path, rel, (MDB1, wide, tuple(batch)))); batch, size = [], 0
         if batch: jobs.append((path, rel, (MDB1, wide, tuple(batch))))
     return jobs, consumed
 
 def mvgl_shaders(path, rel, wide, entries, out):
-    """A batch of MVGL .shad entries (mvgl_jobs), each decoded and scanned as a shader container"""
+    """A batch of MVGL .shad entries (mvgl_jobs), each decoded and scanned as a shader container; returns same-archive (<stem>_vp.shad, <stem>_fp.shad) pairs whose decoded stages match."""
     import mvgl
+    stems = collections.defaultdict(lambda: {'vs': set(), 'ps': set()})
     with open(path, 'rb') as f:
         for nm, off, n, cn in entries:
             try: d = mvgl.read_entry(f, off, n, cn, wide)
             except (ValueError, OSError) as e: red(f'/{rel}/{nm}: {e}')
+            before = len(out)
             scan_blob(d, f'/{rel}/{nm}', out)
+            key = mvgl_stem(nm)
+            added = out[before:]
+            if key is not None and len(added) == 1 and added[0][1] == key[1] and '#NXSH@' in added[0][0]:
+                stems[key[0]][key[1]].add(skey(added[0][2], added[0][3]))
+    return {(v, p) for stg in stems.values() for v in stg['vs'] for p in stg['ps']}
 
 TTDAT = b'TTDAT'   # job tag: TT Games' indexed .nnx_shaders members (ttdat.py)
 def ttdat_jobs(files, parts=64):
@@ -4540,13 +4562,14 @@ def ue_inline_shaders(d, label, out):
         if why: red(f'{label}: shader at {at:#x} ({st}): {why}')
         out.append((f'{label}#UE{at:x}', st, bytes(ctl), bytes(code)))
     # UE4 also stores Oodle records in {u64 raw size, u32 stored size, code} frames (Borderlands 3).
-    # A stream may encode LSLG without literal bytes. Its framing only nominates a candidate.
+    # Its framing only nominates a candidate. Require room for an LSLG record before calling
+    # the decoder: ordinary asset data in Dispatch resembles a frame that claims 217 raw bytes.
     if _OODLE is not None or (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES')):
         for m in uepak.OODLE_BLOCK.finditer(d):
             at = m.start()
             if at < 12: continue
             raw, n = struct.unpack_from('<QI', d, at - 12)
-            if not 8 <= n < raw <= 1 << 26 or n > len(d) - at: continue
+            if raw < uepak.LSLG_MIN_SIZE or not 8 <= n < raw <= 1 << 26 or n > len(d) - at: continue
             s = oodle_supposed(d[at:at + n], raw)
             if s: take(s, at, probe=True)
 
@@ -5411,22 +5434,45 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#SDC@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#SDC@', '#BPAK@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
 # each (Team Sonic Racing: 2,116 vertex and 2,399 pixel programs, sumo_shaders); Blizzard's: Diablo III's SNO assets (d3cpk_shaders) and Diablo II: Resurrected's SHAD containers, a file per stage
 # whose permutations the game binds per draw (shad_shaders); and Scimitar's material templates (forge_shaders v25/v27/v31): Assassin's Creed II binds its vertex and pixel
 # programs apart (BindProgram stage bits) and pairs them at draw time, so without the cover 8 pairs failed to link, the Ubisoft logo movie's among them (a black screen with its sound)
-def separable_pairs(keys):
+def separable_pairs(keys, paired=()):
     """Single-stage programs (13 Sentinels: each GLSLC output becomes a program with one stage, and BindProgram's stage bits combine vertex and pixel programs per draw; Unreal combines its shaders per draw
-    from the pipeline state) have their real pairs only at draw time. vs_pad uses only the union of the locations the paired pixel shaders read, so every single-stage vertex shader is paired with
-    a "cover": the fewest pixel shaders whose read locations together equal those of all pixel shaders (greedy, ties go to the smaller key); padded that way, a vertex shader links with any pixel shader.
-    All pairs would be 376 × 375 rows; the cover needs a few rows × 376. No single-stage vertex shader, no cover"""
-    single = [v for v in keys if keys[v][1] == 'vs' and any(s in keys[v][0] for s in SINGLE_STAGE) and '#var' not in keys[v][0]]   # '#var': a GLSLC output of several stages (glslc_program)
-    if not single: return set(), []
-    cover = pixel_input_cover({k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps'})
-    return {(v, p) for v in single for p in cover}, cover
+    from the pipeline state; Bayonetta 2 / Bayonetta / Hades II: single-stage BNSH files) have their real pairs only at draw time. vs_pad uses only the union of the locations the paired pixel shaders read,
+    so every single-stage vertex shader is paired with a "cover": the fewest pixel shaders whose read locations together equal those of all pixel shaders (greedy, ties go to the smaller key); padded that
+    way, a vertex shader links with any pixel shader.
+    All pairs would be 376 × 375 rows; the cover needs a few rows × 376.
+    For BNSH sources, an unpaired pixel shader cannot draw alone on NVN and proves separable BNSH binding, so unpaired BNSH vertex shaders take a cover of the unpaired BNSH pixel shaders; a multi-stage
+    BNSH game has no unpaired BNSH pixel shaders, leaving its depth-only vertex variations untouched. No single-stage vertex shader, no cover"""
+    paired_vs = {v for v, _ in paired}
+    paired_ps = {p for _, p in paired}
+    single = [v for v in keys if keys[v][1] == 'vs' and any(s in keys[v][0] for s in SINGLE_STAGE) and '#var' not in keys[v][0]
+              and not (not keys[v][0].startswith('main') and '#NXSH@' in keys[v][0] and v in paired_vs)]   # '#var': multi-stage GLSLC; MVGL <stem>_vp/_fp pairs carry real pairs while embedded main and unpaired MVGL NXSH shaders stay single-stage
+    sp, cover = set(), []
+    if single:
+        cover = pixel_input_cover({k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps'})
+        sp = {(v, p) for v in single for p in cover}
+    by_var = collections.defaultdict(set)
+    for k, v in keys.items():
+        if '#BNSH@' in v[0] and '#var' in v[0]: by_var[v[0]].add((v[1], k))
+    for st_keys in by_var.values():
+        stages = {st for st, _ in st_keys}
+        if 'ps' in stages and ('vs' in stages or 'ms' in stages):
+            paired_vs |= {k for st, k in st_keys if st == 'vs'}
+            paired_ps |= {k for st, k in st_keys if st == 'ps'}
+    single_set = set(single)
+    bnsh_vs = [k for k, v in keys.items() if v[1] == 'vs' and '#BNSH@' in v[0] and k not in paired_vs and k not in single_set]
+    bnsh_ps = {k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps' and '#BNSH@' in v[0] and k not in paired_ps}
+    if bnsh_vs and bnsh_ps:
+        bnsh_cover = pixel_input_cover(bnsh_ps)
+        sp |= {(v, p) for v in bnsh_vs for p in bnsh_cover}
+        cover = list(dict.fromkeys([*cover, *bnsh_cover]))
+    return sp, cover
 
 SMASH_ARC = struct.pack('<Q', 0xABCDEF9876543210)   # smash_arc.MAGIC (scan_file reads only the first bytes, without importing the reader)
 BND2 = b'bnd2'
@@ -5562,6 +5608,64 @@ def heaps_shaders(d, label):
         found += glslc_shaders(base64.b64decode(m[1]), f'{label}@{m.start():#x}', need=False)
     if not found: red(f'{label}: no GLSLC output in //BIN= comments')
     return found
+
+HVP6 = b'\0\0\x06\0\0\0\0\0'
+HVP_HEADER = struct.Struct('<8sIII')
+HVP_ENTRY = struct.Struct('<7I')
+
+
+def hvp_shaders(path, label):
+    """Read the .zfx effects in a Godot HVP archive. Switch effects store the NVN code area immediately before its control section."""
+    from forge import lzo1x
+
+    found = []
+    with open(path, 'rb') as f:
+        end = f.seek(0, os.SEEK_END)
+        f.seek(0)
+        _, count, _, name_size = HVP_HEADER.unpack(f.read(HVP_HEADER.size))
+        index_end = HVP_HEADER.size + name_size + count * HVP_ENTRY.size
+        if index_end > end:
+            red(f'{label}: HVP index runs past the archive')
+        names = f.read(name_size)
+        index = f.read(count * HVP_ENTRY.size)
+        for _, flags, _, size, name_at, offset, stored in HVP_ENTRY.iter_unpack(index):
+            if flags == 4:
+                continue
+            name_end = names.find(b'\0', name_at)
+            if name_end < 0:
+                red(f'{label}: invalid HVP name offset {name_at:#x}')
+            name = names[name_at:name_end]
+            if not name.endswith(b'.zfx'):
+                continue
+            where = f'{label}#HVP@{offset:#x}/{name.decode("utf-8")}'
+            if not (index_end <= offset and 0 < stored <= end - offset and 0 < size < 1 << 28):
+                red(f'{where}: invalid HVP effect size or location')
+            f.seek(offset)
+            body = f.read(stored)
+            if flags == 1:
+                body = lzo1x(body, size)
+            if flags not in (0, 1) or len(body) != size or body[4:8] != b'SERZ':
+                red(f'{where}: invalid HVP effect encoding')
+            for match in re.finditer(re.escape(CTL_MAGIC), body):
+                c = match.start()
+                if c + 0x760 > len(body):
+                    continue
+                code_size, = struct.unpack_from('<I', body, c + 0x704)
+                k = c - code_size
+                if k < 8 or body[k:k + 4] != GFX_MAGIC:
+                    continue
+                lengths = struct.unpack_from('<II', body, k - 8)
+                control_size, = struct.unpack_from('<I', body, c + 0x20)
+                if lengths != (code_size, control_size) or not 0x760 <= control_size <= len(body) - c:
+                    red(f'{where}: invalid NVN stage lengths at {k:#x}')
+                ctl, code = body[c:c + lengths[1]], body[k:c]
+                stage = glslc_stage(ctl, code)
+                why = check(where, stage, ctl, code) if stage else 'unknown NVN stage'
+                if why:
+                    red(f'{where}: {why}')
+                found.append((f'{where}@{k:#x}', stage, ctl, code))
+    return found
+
 
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
 def main_imports(img):   # the names main imports (its dynamic symbols)
@@ -5972,6 +6076,64 @@ def ppkg_shaders(path, label):
     return found
 
 
+BPAK_SHADER = struct.pack('<4s3I', b'BPAK', 1, 2, 1)
+
+
+def bpak_shaders(path, label):
+    """Read Jade's BPAK shader archive. Index offsets are relative to the 24-byte header.
+
+    Each index row has a name kind byte (0 for a string), a length-prefixed name,
+    then the unpacked and packed lengths, eight reserved bytes and a 64-bit offset.
+    The 16-byte SBC header starts with the NVN stage, control length and code
+    length. The code area and control section follow in that order.
+    """
+    import lz4.block
+
+    found = []
+    with open(path, 'rb') as archive:
+        size = archive.seek(0, 2)
+        archive.seek(0)
+        header = archive.read(24)
+        count, index_size = field(header, '<2I', 16, label)
+        index_start = size - index_size
+        if header[:16] != BPAK_SHADER or index_start < len(header) or not 0 < count <= index_size // 30:
+            red(f'{label}: invalid BPAK shader archive header or index bounds')
+        archive.seek(index_start)
+        index = archive.read(index_size)
+        pos = 0
+        for _ in range(count):
+            kind, name_size = field(index, '<BI', pos, label)
+            if kind != 0 or not name_size:
+                red(f'{label}: invalid BPAK shader member name at index offset {pos:#x}')
+            pos += 5
+            name = span(index, pos, name_size, label).decode('utf-8', errors='replace')
+            pos += name_size
+            where = f'{label}#BPAK@{name}'
+            raw, stored, offset = field(index, '<2I8xQ', pos, where)
+            pos += 24
+            offset += len(header)
+            if not 0 < stored <= index_start - offset or not 16 <= raw <= 255 * stored:
+                red(f'{where}: invalid BPAK shader member range or length')
+            archive.seek(offset)
+            try:
+                data = lz4.block.decompress(archive.read(stored), uncompressed_size=raw)
+            except lz4.block.LZ4BlockError as error:
+                red(f'{where}: invalid BPAK LZ4 block: {error}')
+            stage_id, control_size, code_size = field(data, '<3I', 0, where)
+            if len(data) != raw or 16 + code_size + control_size != raw:
+                red(f'{where}: invalid SBC member length')
+            code, control = data[16:16 + code_size], data[16 + code_size:]
+            stage = ('vs', 'ps', 'gs', 'hs', 'ds', 'cs')[stage_id] if stage_id < 6 else None
+            if stage is None or stage != glslc_stage(control, code) or code[:4] not in (GFX_MAGIC, CS_MAGIC):
+                red(f'{where}: invalid SBC shader stage {stage_id}')
+            if why := check(where, stage, control, code):
+                red(f'{where}: {why}')
+            found.append((where, stage, control, code))
+        if pos != len(index):
+            red(f'{label}: BPAK entry count does not match its index length')
+    return found
+
+
 KTGL_DATABIN = struct.pack('<4I', 1, 0x18, 1, 0)
 KTGL_TDPACK = b'tdpack\0\0'
 
@@ -6046,6 +6208,15 @@ def scan_file_in(args):
     import idcl, kpka
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
+    if ext.lower() == '.drp':
+        from drp import shader_members
+
+        found = []
+        with open(path, 'rb') as f:
+            for name, data in shader_members(f):
+                found.extend(glslc_shaders(data, f'/{rel}#{name}'))
+        if found:
+            return rel, uniq_keys(found), var_pairs(found), {}
     if ext.lower() == '.glslcobj':
         with open(path, 'rb') as f:
             found = glslcobj_shaders(f.read(), '/' + rel)
@@ -6080,6 +6251,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), set(), {}
     if head[:8] == PPKG2:
         found = ppkg_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), set(), {}
+    if head == BPAK_SHADER:
+        found = bpak_shaders(path, '/' + rel)
         return rel, uniq_keys(found), set(), {}
     if ext == '.archive' and head[:8] == b'RDAR\x0c\0\0\0':   # REDengine 4 cooked assets; its Switch 2 GPU programs are kept in the separate RDHS caches.
         return rel, {}, set(), {}
@@ -6197,8 +6371,8 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found) | {(a, b, 'cover') for a, b in pairs}, extra
     if len(args) > 2 and args[2][0] == MDB1:   # .shad entries of a Media.Vision MVGL archive (mvgl_jobs)
         if args[2][1] is None: red(args[2][2])
-        mvgl_shaders(path, rel, args[2][1], args[2][2], found)
-        return rel, uniq_keys(found), var_pairs(found), trees
+        pairs = mvgl_shaders(path, rel, args[2][1], args[2][2], found)
+        return rel, uniq_keys(found), var_pairs(found) | pairs, trees
     if len(args) > 2 and head[:4] == kpka.KPKA:   # entries of an RE Engine PAK (kpka.jobs)
         kpka.read_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -6222,6 +6396,9 @@ def scan_file_in(args):
     if head[:4] == SHARC:   # GIANTS Engine shader archive
         with open(path, 'rb') as f: found = sharc_shaders(f.read(), '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if ext.lower() == '.hvp' and head[:8] == HVP6:
+        found = hvp_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), set(), trees
     if head[:3] == b'PAK':   # a Heaps PAK archive (Dead Cells): only its shader cache is read, not its 2 GB of other files (heaps_pak_files, heaps_shaders)
         with open(path, 'rb') as f:
             members = heaps_pak_files(f)
@@ -6698,7 +6875,7 @@ def main():
     pairs = {x for x in pairs if len(x) == 2}
     prog -= pairs
     pso_cover -= pairs | prog
-    sp, cover = separable_pairs(keys)
+    sp, cover = separable_pairs(keys, pairs | prog)
     sp_cover = sp - pairs   # synthetic single-stage covers stay separate from real variation pairs so pso_offline.py and pso_prebuild skip them while dmsh_build.py still pads outputs
     if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
     rows, facts, stat = write_packages(pkg, keys)
@@ -6715,6 +6892,7 @@ def main():
                                             ('Needle', any('#NEEDLE@' in r[4] for r in rows)),
                                             ('Visual Concepts ZIP shaders', any('#VC@' in r[4] for r in rows)),
                                             ('Unreal Engine shader code archives', any('#UE' in r[4] for r in rows)),
+                                            ('Media.Vision NXSH', any('#NXSH@' in r[4] for r in rows)),
                                             ('Telltale effect packs', any('#TTFX@' in r[4] for r in rows))) if hit)
         f.write(f'# kind: evidence  {NOTE} ({kinds} in RomFS + main) → control section + code area keys (dm/gfx/tools/shader_split.py)\n')
         f.write('# column 5 names the chosen source of each key, a copy in the game before one in an add-on; no PC shader pairing supplied\n')

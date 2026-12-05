@@ -239,6 +239,13 @@ Guest threads, their synchronization and how the host schedules them. Each entry
   - [Thronebreaker: The Witcher Tales](../../dm/games/0100E910103B4000/README.md#found-on-this-game) 1.0.2 (Unity 2018.4.2f1) supplies another verified writer-sleep fingerprint.
 - **Check:** another Unity title that stops this way: look for `stlr` followed by a plain `ldr` of the other word in its `ThreadedStreamBuffer` (the functions around the `AcquireSemaphore` the worker waits in).
 
+### Unity releases cached renderers before their culling jobs finish
+
+- **Symptom:** the tutorial crashes during rendering with a null or invalid indirect call from one of two variants of the camera's culling loop. On Fitness Boxing 2 1.2.0 the call sites are `main+0x1d39820` and `main+0x1d39fdc`.
+- **Cause:** Unity trims per-camera renderer caches as the render call returns. The trim calls each deleting destructor, while the results destructor waits for that camera's outstanding culling jobs later. In frame 7007, the pool release at `main+0x1b5f5f8` wrote its free-list link over a renderer's virtual table pointer. The main thread then ran a pending culling job while joining its fence and read that same link as the virtual table pointer. A worker also hit this race when the wait ran only before the later cleanup pass.
+- **Fix:** `dm/tools/engine_patches.py` calls Unity's existing cull-fence drain for every result in the frame as rendering returns, before the first renderer-cache trim. The drain clears completed handles, so the normal results destructor can finish cleanup. The stub checks the render wrapper, trim, results layout and path to the drain by function fingerprint and verifies the direct call sites.
+- **Found on:** [Fitness Boxing 2: Rhythm & Exercise](../../dm/games/0100073011382000/README.md#renderer-cleanup) 1.2.0 (Unity 2019.3.2f1).
+
 ### Unity's constant-buffer table changed by two threads at once
 
 - **Symptom:** boot crashes in its first second of shader loading, in a `std::map` copy walking a node pointer that is no pointer (`0x7e600004755`, `0x3`), on the main thread or `UnityGfxDeviceWorker` / `UnityPreload`, under a `vector::insert` of 40-byte entries; 3 of 7 Mac boots, the others run on.
@@ -401,7 +408,7 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
 
 - **Symptom:** abort in `os::WaitSystemEvent` under `oe::PopNotificationMessage` (The Legend of Zelda: Link's Awakening); one guest thread at about 1000 ms/s on the iPhone only, the phone hot, CPU energy 5–7 W (Monster Hunter Rise's `MessageSuperviseThread`, priority 32, in the `[nvn] threads` lines).
 - **Cause:** the host keeps the notifications in a queue of its own. The blocking pop waits on the system event `oe::Initialize` would have created, and the host's `Initialize` is a no-op. Monster Hunter Rise's thread waits on `oe::GetNotificationMessageEvent()` with `os::WaitAny`, which does not clear an event, then pops notifications until the queue is empty. The host only ever signalled its notification event, so after the first focus change (iOS changes focus at launch; the Mac does not) it stayed set and the loop never blocked again.
-- **Fix:** the host now implements the blocking pop on its notification queue (a condition variable, then the `TryPop` path), and the event follows the queue as the am service's does: set while a notification is queued, cleared when the last one is popped (`hle_oe.c` `mq_ev_sync`, `hle_clear_system_event`).
+- **Fix:** the host implements the blocking pop on its notification queue, and the event follows the queue as the am service's does: set while a notification is queued, cleared when the last one is popped (`hle_oe.c` `mq_ev_sync`, `hle_clear_system_event`). The blocking pop shares that event. See [Suspending a thread waiting for an applet notification](#suspending-a-thread-waiting-for-an-applet-notification).
 - **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) (SDK 8.2.0, the blocking pop); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (the event).
 - **Check:** Mac repro `DM_OE_SCRIPT=focus=2@5,focus=1@6` (the script also starts at the game's first `GetNotificationMessageEvent`, since such a game pops only once the event fires): before 995 ms/s, CPU 109%, 6.97 W; after, the thread is idle and CPU energy is 0.05 W.
 
@@ -409,9 +416,17 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
 
 - **Symptom:** Paper Mario: The Thousand-Year Door 1.0.1 stays black before its first frame. The main thread stops at `main+0x32796c`, after starting `SYS_Notification`; the priority-28 notifier is in `oe::PopNotificationMessage`, while the priority-44 main thread waits for its same-core wake handoff.
 - **Cause:** the notification HLE blocks in a host `pthread_cond_wait`, outside the guest kernel's wait bookkeeping. The notifier remains classified as runnable and retains its inherited handoff, so its lower-priority waker cannot continue even though the notifier has no work.
-- **Fix:** `dm_thread_native_wait` marks the blocked native-wait interval under the scheduler lock and drops the inherited handoff. `PopNotificationMessage` enters that state while holding the queue mutex, waits, and restores runnable state after reacquiring the mutex. Ordinary native execution is still runnable.
+- **Fix:** `dm_thread_native_wait` marks the blocked native-wait interval under the scheduler lock and drops the inherited handoff. Ordinary native execution is still runnable. The original fix applied this to `PopNotificationMessage` around its condition wait. The blocking pop now uses the SDK's event wait, which yields the core through the usual SVC path.
 - **Found on:** [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md#startup).
-- **Check:** the original PR #291 reproducer on upstream `1402ded2` blocks until its watchdog exits with code 99. `make -C dm/host/tests GAME=0100ECD018EBE000 notify-scheduler` now uses real `CreateThread`, `StartThread`, wait-for-exit and close SVCs; only the assembly transition to a guest stack is replaced by a C test entry. The original notification HLE strands `StartThread` until the watchdog exits with code 99. The fixed HLE passes 100 runs in each scheduling mode, including a wake without a queued message, runnable-state restoration and delivery of focus notification 15. The full host test suite (`make -C dm/host/tests GAME=0100ECD018EBE000 run`) also passes with CoreAudio access. The game's note records its separate Mac startup comparison and iPhone report.
+- **Check:** the original PR #291 reproducer on upstream `1402ded2` strands `StartThread` until its watchdog exits with code 99. The native-wait fix passed 100 runs in each scheduling mode. `notify-scheduler` retains checks for the start handoff, a wake without a queued message and focus notification delivery with the SDK wait. The game's note records its Mac startup comparison and iPhone report.
+
+### Suspending a thread waiting for an applet notification
+
+- **Symptom:** startup stalls and logs `[RED] thread 0x102d still not suspended after more than 1 second (stuck in host code?)`.
+- **Cause:** the IL2CPP garbage collector calls `SetThreadActivity` to suspend the notification thread. The host's blocking `oe::PopNotificationMessage` was waiting indefinitely on a native condition variable. The pause signal handler can stop a thread in guest code, and the SVC gate can park a blocked thread with its guest context. The native condition wait had neither boundary. A Mac sample put the requester in SVC `0x32` and the notification thread in `h_oe_PopMsg`.
+- **Fix:** the SDK's original `PopNotificationMessage` (SDK 13.3.5 `sdk+0x36d6e0`) uses `nn::os::WaitSystemEvent`. The host's blocking pop calls that SDK function on the caller's guest stack with the host queue's event. This preserves the guest stack and context at the `WaitSynchronization` SVC and uses the normal same-core handoff. The host synchronizes the event and queue under the same lock.
+- **Found on:** [DRAGON QUEST MONSTERS: The Dark Prince](../../dm/games/0100A77018EA0000/README.md).
+- **Check:** `notify-scheduler` pauses the blocked waiter, reads its guest register, SP and PC, queues a focus notification while it is paused, and checks delivery after resume in both scheduling modes.
 
 ### File system calls are service requests
 

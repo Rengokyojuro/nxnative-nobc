@@ -238,6 +238,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `t_nvn` verifies literal 33,333,333 / 16,666,666 ns periods for 30 / 60, display-link targets, disabled frame-step logic for native engines, target zero and movie/state-page precedence. All 134 NVN checks pass with Metal validation.
 - **Found on:** [NieR:Automata iPhone controls](../../dm/games/010056B015FE8000/README.md#iphone-resolution-and-frame-rate-controls).
 
+### Native frame-rate settings in a loose INI
+
+- **Symptom:** The stock game presents at 30 FPS despite headroom on the Mac. A display-interval override can present at 60 FPS while the engine still uses its stock configuration.
+- **Cause:** Jade reads two named integers from its loose display configuration. The refresh rate defines its CPU frame budget and the present interval tells NVN how many display ticks to hold a frame.
+- **Fix:** The NSP packer reads `ini_defaults.tsv` and stages the native refresh rate and present interval together. It replaces only the integer tokens at unique, recognized settings and keeps the original image when any setting fails validation. The engine applies the new values through its normal configuration reader.
+- **Check:** The staging tests verify both values, reuse of the staged image and rejection of ambiguous or unknown settings. The game note records Mac validation and frame timing.
+- **Found on:** [Beyond Good & Evil - 20th Anniversary Edition](../../dm/games/0100E0A01DD20000/README.md#frame-rate).
+
 ### Liquid Engine waits before presenting
 
 - **Symptom:** Frostpunk presents about 30 frames per second with spare GPU time, even at NVN interval 1.
@@ -428,6 +436,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** the event follows the frame step: `nvn_vsync_hz` (`hle_nvn.c`) is 120 while 120 fps is on (`fps_high`), its hold is one tick of 1/120 s and the cap is 120, else 60. `mtl_link_wait_vsync` then waits one tick of a 120 Hz link instead of two, and the event's own clock (`hle_sdk16.c`, no link) sleeps 1/120 s; `DM_VSYNC_HZ` still fixes a rate. The hold's trial at 120 already has the event at 120, so a game that waits for it can pass the trial. The event is 60 Hz in every other case, so a game without `fps_max 120`, or at 60, sees no change.
 - **Found on:** [The Rogue Prince of Persia](../../dm/games/01008D9022462000/README.md): 8.33 ms frames through the first level at 120 (60 while the intro movie plays), the speed right by the user's play test. DRAGON BALL: Sparking! ZERO and Pikmin 4 bind the event too and reached 120 before, so they do not wait for it each frame. A/B at 120 (2026-11-08, hosts of `4f47d211` without and with this change, headless, the same saves and presses): the same frame times in every window (8.37 ms, 16.6 while a movie plays) and their scripted scenes (Sparking! ZERO's tutorial battle start, Pikmin 4's prologue narration and first dialogue) at the same seconds, so neither counts the event as time.
 - **Check:** none of its own; the hold and the cap are `t_fstep`'s, and the frame times are in the run log (`timing up to frame`).
+
+### Serious Engine's menu frame limit
+
+- **Symptom:** the title screen and main menu draw at about 33 fps while the opening gameplay reaches 60 on the same Mac.
+- **Cause:** both Switch graphics presets set `men_iMaxAllowedFPS` to 33. The engine limits how often the menu draws before it submits a frame to Vulkan.
+- **Fix:** `gro_defaults.py` reads the active presets from the game's ZIP-backed GRO archives and sets the named integer in a small archive that loads later. The packer adds that archive to a staged RomFS. The engine reads both presets through its existing settings loader, including if the player switches presets.
+- **Found on:** [The Talos Principle](../../dm/games/010092A00D43C000/README.md#frame-rate).
 
 ### Unreal's frame limit and present interval, found by name
 
