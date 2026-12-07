@@ -6,6 +6,7 @@ t_*
 *.dSYM/
 # Tools built here that are not tests
 nvn_replay
+build/
 .precommit.err
 .precommit_snap/
 probe_sparse_tiles
