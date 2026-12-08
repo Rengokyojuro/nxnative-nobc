@@ -40,14 +40,13 @@ public func dmGameMenu() -> UnsafeMutableRawPointer {
 }
 
 private func gameMenuItems() -> [UIMenuElement] {
-    let names = ["2D", "3D", GameMenuText.tap.text]
-    let layouts = (0..<3).filter { dm_pad_layout_offered(Int32($0)) }.map { l in
-        UIAction(title: names[l], state: dm_pad_layout() == l ? .on : .off) { _ in dm_pad_layout_set(Int32(l)) }
+    var controls: [UIMenuElement] = []
+    if dm_pad_tap_offered() {
+        let tapOn = dm_pad_tap()
+        controls.append(UIAction(title: GameMenuText.tap.text, state: tapOn ? .on : .off) { _ in dm_pad_tap_set(!tapOn) })
     }
-    let layout = UIMenu(title: GameMenuText.controllerLayout.text, options: .singleSelection, children: layouts)   // a choice's value shows in its submenu: a subtitle would make each row two lines
-    var controls: [UIMenuElement] = [layout]
     if dm_pad_custom_offered() { controls.append(touchControlsMenu()) }
-    if dm_touch_edit_offered() {   // a profile with a custom touch layout (touch_controls), in the 2D layout: move, resize and fade the controls (DmGamepad.m)
+    if dm_touch_edit_offered() {   // touch controls on screen: move, resize and fade the controls (DmGamepad.m)
         controls.append(UIAction(title: GameMenuText.editTouchControls.text, image: UIImage(systemName: "hand.draw")) { _ in dm_touch_edit_begin() })
     }
     var items: [UIMenuElement] = []
@@ -66,7 +65,7 @@ private func gameMenuItems() -> [UIMenuElement] {
             if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
         }
     }
-    if !placed { items.insert(UIMenu(options: .displayInline, children: controls), at: 0) }
+    if !placed && !controls.isEmpty { items.insert(UIMenu(options: .displayInline, children: controls), at: 0) }
     if PrewarmUpload.available {
         let upload = UIAction(title: PrewarmUpload.label, state: PrewarmUpload.enabled ? .on : .off) { _ in
             PrewarmUpload.setEnabled(!PrewarmUpload.enabled)
@@ -93,7 +92,7 @@ private func touchControlsMenu() -> UIMenu {
     let opacity = UIMenu(title: "Opacity", options: .singleSelection, children: opacities)
     let swapOn = dm_pad_swap_face()
     let swap = UIAction(title: "Swap A/B and X/Y", state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
-    let toggles = [(Int32(0), "Left stick"), (Int32(1), "D-pad"), (Int32(2), "Right stick")].map { id, title in
+    let toggles = [(Int32(0), "Left stick"), (Int32(1), "D-pad"), (Int32(2), "Right stick"), (Int32(3), "L3 / R3")].map { id, title in
         let on = dm_pad_control_shown(id)
         return UIAction(title: title, state: on ? .on : .off) { _ in dm_pad_control_set(id, !on) }
     }
