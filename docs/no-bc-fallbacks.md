@@ -43,7 +43,7 @@ Four fallbacks in one file, `dm/gfx/nvn/nvn_nobc_sparse.inc`, included by `nvn_m
   - `make cap_sparse_whole && ./cap_sparse_whole`: 66/0 (the budget, placeholders for 2D, 2D array and 3D, no-ops on a refused texture, release).
   - `make t_sparse_tiles && ./t_sparse_tiles`: 4391/0 native; `DM_TEST_NO_BC=1 ./t_sparse_tiles`: 4357/0, with the BC1 and BC6H volumes skipped (`whole_volume_ok`). Upstream `08b2819f` replaced our bounded drain loop after the 3D Finalize with its `defer_drain_wait()`. Not in `make run`: it has taken a Mac down in the GPU driver when its 3D volumes were made whole (`DM_TEST_SPARSE_STRESS=1` is the opt-in).
   - `make sparse_heap_cap && ./sparse_heap_cap`: 29/0; the iOS headroom check is not covered by a test, a Mac has no `os_proc_available_memory` (the budget counts heaps: a 20 MB budget with 16 MB heaps refuses the second heap and a 16 MB whole texture; the 257th tile reads 0 without a crash; a freed tile is reused).
-  - `t_sparse_copy` 76/0 and `t_sparse_pool_cache` 101/0 (the shared sparse pool code the merge touches).
+  - `t_sparse_copy` 115/0 (read off a Mac run after the 2026-12-09 merge of `812724799`, which added upstream's virtual-pool cases) and `t_sparse_pool_cache` 101/0 (the shared sparse pool code the merge touches).
 - **Open:** BC1 / BC4 / BC5 (two Metal tiles per NVN tile), BC7 and BC6H (256 KB pages) are not mapped yet; they stay whole and capped.
 
 ## 5. Vulkan without BC
@@ -58,7 +58,7 @@ Four fallbacks in one file, `dm/gfx/nvn/nvn_nobc_sparse.inc`, included by `nvn_m
 
 - **What:** the app's memory warning, the system's memory-pressure source and a headroom watermark (every 30 frames) request a trim at the next submission: ghost table to 64 entries, view cache, shared textures, malloc relief. It runs beside upstream's own pressure response (`DM_NVN_MEM_PRESSURE`, idle-texture eviction); the two were never merged into one.
 - **Files / hooks:** `nvn_mtl.m` (`mtl_mem_pressure_request`, `mtl_mem_pressure_tick`, `mem_trim_if_requested`, called from `mtl_sub_begin`), `nvn_obj.h` (declarations), `hle_nvn.c` (the tick, one line), `nvn_owner.{h,m}` (`own_ghost_limit_set_locked`, `own_ghost_enforce_locked`), `dm/ios/Sources/front_ios.m` (the memory-warning observer).
-- **Tests:** `t_serial_owner` 225/0 (the ghost table cases; 217 before upstream `04308104` added its alias cases); the rest is device-only (a 38 minute Blasphemous 2 run showed 0 pressure events).
+- **Tests:** `t_serial_owner` 231 checks: 225 passed and 6 failed after the 2026-12-09 merge, the same 6 that fail on a clean upstream `main` (upstream `82bf71f7a` changed `own_rename_locked`; lines 360, 363, 508, 512, 647, 648 of the test were not updated), none of them ours (the ghost table cases; 217 before upstream `04308104` added its alias cases); the rest is device-only (a 38 minute Blasphemous 2 run showed 0 pressure events).
 
 ## 7. The phone as a motion controller
 
