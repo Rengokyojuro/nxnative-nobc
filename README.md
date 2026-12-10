@@ -35,6 +35,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md) — opening and training pitch tested with the Mac development build
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
@@ -55,6 +56,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md) — opening tested
+- [Resident Evil Requiem](dm/games/0400A58024718000/README.md) — opening tested
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md) — opening tested with the Mac development build
