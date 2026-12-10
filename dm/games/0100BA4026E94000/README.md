@@ -1,6 +1,6 @@
 # Castlevania: Belmont's Curse (`0100BA4026E94000`)
 
-Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP with FMOD (one AudioOut) on NVN. Modules `main`, `subsdk0` (the SDK's movie library, for the opening movie) and `sdk`. Plays on the Mac: the first-run screens, the title, a new game, the opening movie, the dock dialogue, then Paris Streets and the sewer behind it: walking, jumping, attacks, an enemy killed, damage, healing, a death and respawn, and a save loaded after a restart. No game-specific rewriter cut and no host change of its own. iPhone and iPad validation remains open.
+Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP with FMOD (one AudioOut) on NVN. Modules `main`, `subsdk0` (the SDK's movie library, for the opening movie) and `sdk`. Plays on the Mac: the first-run screens, the title, a new game, the opening movie, the dock dialogue, then Paris Streets and the sewer behind it: walking, jumping, attacks, an enemy killed, damage, healing, a death and respawn, and a save loaded after a restart. No game-specific rewriter cut and no host change of its own. Plays on the iPhone 15 ([iPhone](#iphone)); iPad validation remains open.
 
 ## What it needs
 
@@ -25,6 +25,18 @@ Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP 
 - The hardware pool would not leave Unity room: the heap check reached alias +4.25 GB of 4.38 GB within two seconds, before the game's own regions. It was not played with that pool; the NSP script's heap check chose 1 GB and every run below used it.
 - The node area takes the SDK-wide function-matched cut (`sdk+0x1423fc` / `+0x142468`, [implementation 5](../../../dm/tools/sdk_patches.py)). The SDK-wide alignment rule reports no match, correctly: this `sdk` aligns regions to 64 KB or 2 MB only (`sdk+0x142544`), as [Cult of the Lamb](../01002E7016C46000/README.md#memory)'s does.
 - **Current:** alias region high-water mark +3.50 to +3.51 GB of 4.38 GB with at most 1.76 GB mapped, the same at the end of every run that reached play. Resident about 2.5 GB (peak 2.62 GB) and at most 0.78 GB of GPU memory over a 15-minute windowless run through the first areas, a death and a respawn; 2.95 GB resident at most in a windowed run from a fresh save. Later areas are not measured: with about 0.87 GB of the alias region left, they are the first place to look if a later area fails.
+
+## iPhone
+
+**Current (2026-12-10):** the first device run, iPhone 15 (A16, 6 GB, no BC formats), an IPA of the `no-bc` branch at `0e31ad828` (shader chain `97977ce15a1e`), docked 1920x1080 with the hardware-pool layout above, about 17 minutes (59,100 frames). The player saw no graphical glitch; the log has no `[RED]` line.
+
+- Frame time in the typical 300-frame window: p50 16.64 ms, p95 17.08 ms; one of 197 windows had p95 above 20 ms. 81 frames dropped on screen. GPU about 13.5 to 14.5 ms a frame in play.
+- Guest memory in files (`DM_GUEST_FILE` unset): footprint 294 to 544 MiB, which leaves out the 1.1 to 1.3 GB of file pages mapped; no memory-pressure event.
+- Thermal state 0, then 1 later in the session (brightness 0.20).
+- Prewarm built 1,009 render and 18 compute pipelines in 5.5 s (47 shader keys of the list are not in this version's shader map); no pipeline time on the submit thread afterwards.
+- Hitches: one 5.5 s frame about 14 s after the start, with several of about 0.5 s around startup, and single frames of 0.3 to 0.5 s in play. Their cause is **open**: they have no new pipeline or shader library, and GPU and submit times stay low.
+- **Handheld (current, 2026-12-10):** the same IPA a few minutes after the docked run, 1280x720, about 13 minutes (45,300 frames), Discord activity on (it linked and set the activity). No `[RED]` line, no memory-pressure event. p50 16.64 ms, p95 16.98 ms in the typical window; 94 frames dropped; GPU 8.6 ms a frame in the median window (13.7 docked), at most 12.4; footprint 220 to 529 MiB. Thermal state 1 from frame 12,900 (44,700 docked), but this run started on a phone warm from the docked one, so heat does not compare.
+- Both runs were played with a controller with a gyro (EasySMX M15).
 
 ## Files and shaders
 
@@ -52,8 +64,8 @@ Update 1.1.0 (v65536) over the base game, SDK 19.3.16. Unity 2022.3.62f2 IL2CPP 
 
 ## Open
 
-- The profile was migrated from `app_pool 0x40000000` to the hardware pool (`app_pool 0xCD500000`) plus `stdalloc_cap 0x40000000` (1 GB StandardAllocator cap; [The heap check's 1 GB pool picked a game's low graphics](../../../docs/reference/memory.md#the-heap-checks-1-gb-pool-picked-a-games-low-graphics)); re-testing under `DM_ALIAS_SIZE=<mem_alias>` on Mac / on iPhone with that layout remains open.
-- iPhone and iPad runtime validation; no IPA has been built.
-- Sound is checked only in the log (one AudioOut, no underruns): nobody has listened to it. Input has gone only through `DM_CTL`, not a controller or the keyboard.
-- Everything past the sewer's first room, including bosses and the area changes after it, and memory there.
+- The profile was migrated from `app_pool 0x40000000` to the hardware pool (`app_pool 0xCD500000`) plus `stdalloc_cap 0x40000000` (1 GB StandardAllocator cap; [The heap check's 1 GB pool picked a game's low graphics](../../../docs/reference/memory.md#the-heap-checks-1-gb-pool-picked-a-games-low-graphics)); it ran on the iPhone ([iPhone](#iphone)); re-testing under `DM_ALIAS_SIZE=<mem_alias>` on the Mac remains open.
+- iPad runtime validation; on the iPhone, the cause of the 0.3 to 0.5 s frames, and a heat comparison of docked and handheld from a cool phone.
+- Sound is checked only in the logs (no underruns): no report of how it sounds. On the Mac, input has gone only through `DM_CTL`, not a controller or the keyboard.
+- On the Mac, everything past the sewer's first room, including bosses and the area changes after it, and memory there. How far the iPhone run got was not recorded.
 - The base game alone was not played or registered; packing it takes a derived profile.
